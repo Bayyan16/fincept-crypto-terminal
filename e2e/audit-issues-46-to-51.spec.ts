@@ -544,4 +544,223 @@ test.describe('Issues #46-#51 End-to-End Real-Money Integrity & Automation Contr
     expect(evalRes.cutDecision).toBe('AUTO_CUT_INVALIDATED');
     expect(evalRes.rsiPeakDecision).toBe('AUTO_TAKE_PROFIT_NOW');
   });
+
+  test('PRECISION LONG & SHORT ENTRY ACCURACY: blocks shooting-star traps, hammer traps, parabolic chases, and breaking catalyst conflicts while approving clean trend-aligned LONG & SHORT', async ({
+    page,
+  }) => {
+    await page.goto('/pro/', { waitUntil: 'domcontentloaded' });
+    const res = await page.evaluate(async () => {
+      const forum: any = await import('/src/engine/multiAgentForum.ts');
+      const now = Date.now();
+      const baseMkt = {
+        symbol: 'SOL-PERP',
+        baseAsset: 'SOL',
+        quoteAsset: 'USDT',
+        hlCoin: 'SOL',
+        binanceSymbol: 'SOLUSDT',
+        marketType: 'PERP',
+        primaryExchange: 'BINANCE',
+        supportedExchanges: ['BINANCE'],
+        price: 100,
+        change24h: 2.5,
+        high24h: 104,
+        low24h: 96,
+        volume24hUsd: 850_000_000,
+        openInterestUsd: 240_000_000,
+        fundingRate: 0.008,
+        spreadBps: 0.8,
+        depthPlusMinusHalfPctUsd: 6_500_000,
+        dexPoolTvlUsd: 0,
+        liquidityScore: 94,
+        obiScore: 0.35,
+        cvdDelta15mUsd: 450_000,
+        whaleNetFlow1hUsd: 1_200_000,
+        whaleBias: 'ACCUMULATING',
+        isLiveSynced: true,
+        hasRealOrderbook: true,
+        hasRealCandles: true,
+        hasRealWhaleFlow: true,
+      };
+      const liveBookLong = {
+        bids: [{ price: 109.98, size: 800, totalUsd: 88_000, cumulativeUsd: 88_000, exchange: 'BINANCE' }],
+        asks: [{ price: 110.02, size: 300, totalUsd: 33_000, cumulativeUsd: 33_000, exchange: 'BINANCE' }],
+        spreadUsd: 0.04,
+        spreadBps: 0.36,
+        obiPercent: 34,
+        absorptionDetected: 'BULLISH_ABSORPTION',
+        spoofingAlert: null,
+        isLiveBook: true,
+      };
+      const liveBookShort = {
+        bids: [{ price: 89.98, size: 300, totalUsd: 27_000, cumulativeUsd: 27_000, exchange: 'BINANCE' }],
+        asks: [{ price: 90.02, size: 850, totalUsd: 76_500, cumulativeUsd: 76_500, exchange: 'BINANCE' }],
+        spreadUsd: 0.04,
+        spreadBps: 0.44,
+        obiPercent: -36,
+        absorptionDetected: 'BEARISH_ABSORPTION',
+        spoofingAlert: null,
+        isLiveBook: true,
+      };
+
+      // 1. Clean trend-aligned LONG pullback-continuation (enters right after dip at healthy RSI ~58-65 & BB %B ~0.72)
+      const cleanLongCandles = Array.from({ length: 48 }, (_, i) => {
+        const wave = Math.sin((i - 46) * 0.55) * 1.1;
+        const px = 100 + i * 0.14 + wave;
+        const open = i === 47 ? px - 0.65 : px - 0.18;
+        const close = px;
+        return {
+          time: now - (48 - i) * 900_000,
+          label: `L${i}`,
+          open,
+          high: Math.max(open, close) + 0.35,
+          low: Math.min(open, close) - 0.35,
+          close,
+          volume: i >= 45 ? 950_000 : 500_000,
+          cvd: i * 110_000,
+        };
+      });
+      const longMkt = { ...baseMkt, price: cleanLongCandles[47].close };
+      const cleanLongTa = forum.computeTechnicalAnalysisSnapshot(longMkt, cleanLongCandles);
+      const cleanLongConsensus = forum.runMultiAgentForumConsensus(
+        longMkt,
+        liveBookLong,
+        [],
+        cleanLongCandles,
+        [
+          {
+            id: 'n-bull-1',
+            timestamp: '12:00',
+            source: 'BLOOMBERG CRYPTO WIRE',
+            category: 'ETF_INSTITUTIONAL',
+            headline: 'Solana Institutional Inflows Surge as Derivatives Volume Expands',
+            summary: 'Verified inflows.',
+            affectedAssets: ['SOL'],
+            sentiment: 'BULLISH',
+            credibilityScore: 97,
+            impactScore: 92,
+            verificationProof: 'Verified',
+          },
+        ]
+      );
+
+      // 2. Clean trend-aligned SHORT breakdown (enters right after dead-cat bounce at healthy RSI ~36-43 & BB %B ~0.28)
+      const cleanShortCandles = Array.from({ length: 48 }, (_, i) => {
+        const wave = -Math.sin((i - 46) * 0.55) * 1.1;
+        const px = 100 - i * 0.14 + wave;
+        const open = i === 47 ? px + 0.65 : px + 0.18;
+        const close = px;
+        return {
+          time: now - (48 - i) * 900_000,
+          label: `S${i}`,
+          open,
+          high: Math.max(open, close) + 0.35,
+          low: Math.min(open, close) - 0.35,
+          close,
+          volume: i >= 45 ? 980_000 : 500_000,
+          cvd: -i * 110_000,
+        };
+      });
+      const shortMkt = {
+        ...baseMkt,
+        price: cleanShortCandles[47].close,
+        change24h: -3.4,
+        obiScore: -0.36,
+        cvdDelta15mUsd: -480_000,
+        whaleNetFlow1hUsd: -1_300_000,
+        whaleBias: 'DISTRIBUTING',
+      };
+      const cleanShortTa = forum.computeTechnicalAnalysisSnapshot(shortMkt, cleanShortCandles);
+      const cleanShortConsensus = forum.runMultiAgentForumConsensus(
+        shortMkt,
+        liveBookShort,
+        [],
+        cleanShortCandles,
+        [
+          {
+            id: 'n-bear-1',
+            timestamp: '12:00',
+            source: 'COINDESK WIRE',
+            category: 'REGULATION_SEC',
+            headline: 'Solana ETF Outflows Accelerate Amid Risk-Off Selloff',
+            summary: 'Verified outflows.',
+            affectedAssets: ['SOL'],
+            sentiment: 'BEARISH',
+            credibilityScore: 97,
+            impactScore: 92,
+            verificationProof: 'Verified',
+          },
+        ]
+      );
+
+      // 3. Shooting-Star Bull Trap (giant upper wick rejection) -> MUST NOT recommend LONG!
+      const shootingStarCandles = cleanLongCandles.map((c, idx) =>
+        idx === 47
+          ? { ...c, open: c.close - 0.1, high: c.close + 2.8, low: c.close - 0.25 }
+          : c
+      );
+      const shootingStarTa = forum.computeTechnicalAnalysisSnapshot(longMkt, shootingStarCandles);
+
+      // 4. Hammer Liquidity-Sweep Bear Trap (giant lower wick absorption) -> MUST NOT recommend SHORT!
+      const hammerCandles = cleanShortCandles.map((c, idx) =>
+        idx === 47
+          ? { ...c, open: c.close + 0.1, low: c.close - 2.8, high: c.close + 0.25 }
+          : c
+      );
+      const hammerTa = forum.computeTechnicalAnalysisSnapshot(shortMkt, hammerCandles);
+
+      // 5. Parabolic Vertical Pump (+4x ATR above EMA20) -> Anti-Chase MUST return WAIT!
+      const parabolicCandles = cleanLongCandles.map((c, idx) =>
+        idx >= 45
+          ? { ...c, open: c.open + (idx - 44) * 1.4, close: c.close + (idx - 44) * 1.8, high: c.high + (idx - 44) * 2.0 }
+          : c
+      );
+      const parabolicMkt = { ...longMkt, price: parabolicCandles[47].close };
+      const parabolicTa = forum.computeTechnicalAnalysisSnapshot(parabolicMkt, parabolicCandles);
+
+      // 6. Direct Breaking Bearish Catalyst Conflict Veto against LONG setup
+      const conflictConsensus = forum.runMultiAgentForumConsensus(
+        longMkt,
+        liveBookLong,
+        [],
+        cleanLongCandles,
+        [
+          {
+            id: 'n-hack-conflict',
+            timestamp: '12:00',
+            source: 'COINDESK INSTITUTIONAL CRYPTO WIRE',
+            category: 'REGULATION_SEC',
+            headline: 'Major Solana Ecosystem Protocol Suffers Critical Exploit and Account Freeze',
+            summary: 'Verified direct bearish catalyst.',
+            affectedAssets: ['SOL'],
+            sentiment: 'BEARISH',
+            credibilityScore: 98,
+            impactScore: 96,
+            verificationProof: 'Verified',
+          },
+        ]
+      );
+
+      return {
+        cleanLongSide: cleanLongTa.recommendedSide,
+        cleanLongVerdict: cleanLongConsensus.finalVerdict,
+        cleanShortSide: cleanShortTa.recommendedSide,
+        cleanShortVerdict: cleanShortConsensus.finalVerdict,
+        shootingStarSide: shootingStarTa.recommendedSide,
+        hammerSide: hammerTa.recommendedSide,
+        parabolicSide: parabolicTa.recommendedSide,
+        conflictHasVeto: conflictConsensus.hasVeto,
+        conflictVerdict: conflictConsensus.finalVerdict,
+      };
+    });
+
+    expect(res.cleanLongSide).toBe('LONG');
+    expect(res.cleanLongVerdict).toBe('STRONG_LONG');
+    expect(res.cleanShortSide).toBe('SHORT');
+    expect(res.cleanShortVerdict).toBe('STRONG_SHORT');
+    expect(res.shootingStarSide).not.toBe('LONG');
+    expect(res.hammerSide).not.toBe('SHORT');
+    expect(res.parabolicSide).toBe('WAIT');
+    expect(res.conflictHasVeto).toBe(true);
+    expect(res.conflictVerdict).toBe('VETO_RISK_BLOCK');
+  });
 });

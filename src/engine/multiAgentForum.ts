@@ -561,16 +561,52 @@ export function computeTechnicalAnalysisSnapshot(
     }
   }
 
-  // Immediate Price Action Impulse (confirmation factor, NEVER overrides full counter-trend structure!)
+  // Immediate Price Action Impulse + Candle Wick-Rejection / Liquidity-Sweep Fakeout Filter
   const lastBar = series[series.length - 1];
   const prevBar1 = series[Math.max(0, series.length - 2)];
   const prevBar2 = series[Math.max(0, series.length - 3)];
+  const lastRange = Math.max(lastPrice * 1e-6, lastBar.high - lastBar.low);
+  const lastBody = Math.abs(lastBar.close - lastBar.open);
+  const lastBodyRatio = lastBody / lastRange;
+  const lastUpperWickRatio = (lastBar.high - Math.max(lastBar.open, lastBar.close)) / lastRange;
+  const lastLowerWickRatio = (Math.min(lastBar.open, lastBar.close) - lastBar.low) / lastRange;
+
+  // Shooting-star / blow-off top trap (>=55% upper rejection wick) & Hammer / spring sweep trap (>=55% lower wick)
+  const shootingStarTrap = lastUpperWickRatio >= 0.55 && lastRange >= atr14Raw * 0.65;
+  const hammerSpringTrap = lastLowerWickRatio >= 0.55 && lastRange >= atr14Raw * 0.65;
+
+  // Require real body conviction (>=32% body) and absence of violent opposing rejection wick!
   const isGreenBounceImpulse =
     lastBar.close > prevBar1.close &&
-    lastBar.close >= lastBar.open &&
+    lastBar.close > lastBar.open &&
+    lastBodyRatio >= 0.32 &&
+    !shootingStarTrap &&
     (prevBar1.low <= Math.min(lastBar.low, prevBar2.low) * 1.001 || lastPrice >= ema20);
   const isRedBreakdownImpulse =
-    lastBar.close < prevBar1.close && lastBar.close <= lastBar.open;
+    lastBar.close < prevBar1.close &&
+    lastBar.close < lastBar.open &&
+    lastBodyRatio >= 0.32 &&
+    !hammerSpringTrap &&
+    (prevBar1.high >= Math.max(lastBar.high, prevBar2.high) * 0.999 || lastPrice <= ema20);
+
+  // 6C. Real Pivot RSI Divergence Guard (detects bearish top divergence & bullish bottom divergence)
+  let rsiDivergence: 'BEARISH_DIV' | 'BULLISH_DIV' | 'NONE' = 'NONE';
+  if (series.length >= 28) {
+    const prevSlice = series.slice(-26, -12);
+    const currSlice = series.slice(-12);
+    const prevPeakPx = Math.max(...prevSlice.map((c) => c.high));
+    const currPeakPx = Math.max(...currSlice.map((c) => c.high));
+    const prevTroughPx = Math.min(...prevSlice.map((c) => c.low));
+    const currTroughPx = Math.min(...currSlice.map((c) => c.low));
+    const prevEndIdx = series.length - 12;
+    const prevWindowRsi = computeRsi14(closes.slice(0, prevEndIdx));
+    const currWindowRsi = rsi14;
+    if (currPeakPx > prevPeakPx * 1.001 && currWindowRsi < prevWindowRsi - 4.5 && prevWindowRsi >= 62) {
+      rsiDivergence = 'BEARISH_DIV';
+    } else if (currTroughPx < prevTroughPx * 0.999 && currWindowRsi > prevWindowRsi + 4.5 && prevWindowRsi <= 38) {
+      rsiDivergence = 'BULLISH_DIV';
+    }
+  }
 
   // Composite Sharp Multi-Factor Technical Score (0 - 100; >= 59 LONG, <= 41 SHORT, else WAIT)
   let bullPoints = 50;
@@ -622,18 +658,40 @@ export function computeTechnicalAnalysisSnapshot(
   if (pair.obiScore >= 0.15) bullPoints += 4;
   else if (pair.obiScore <= -0.15) bullPoints -= 4;
 
-  // Dampen choppy/sideways regime (ADX < 14) toward neutral so agent refuses low-quality chop!
-  if (adx14 < 14) {
-    bullPoints = 50 + (bullPoints - 50) * 0.55;
+  // Wick rejection & RSI divergence penalties (prevent buying blow-off tops or shorting liquidity-sweep bottoms!)
+  if (shootingStarTrap) bullPoints -= 9;
+  if (hammerSpringTrap) bullPoints += 9;
+  if (rsiDivergence === 'BEARISH_DIV') bullPoints -= 10;
+  else if (rsiDivergence === 'BULLISH_DIV') bullPoints += 10;
+
+  // Dampen choppy/sideways regime (ADX < 16) toward neutral so agent refuses low-quality chop!
+  if (adx14 < 16) {
+    bullPoints = 50 + (bullPoints - 50) * 0.5;
   }
 
-  // Anti-Chase Overextension Veto: never buy directly into resistance ceiling at RSI >= 74,
-  // and never short directly into support floor at RSI <= 26!
-  const overextendedLongTrap = rsi14 >= 74 && distanceToResistancePct <= 0.7;
-  const overextendedShortTrap = rsi14 <= 26 && distanceToSupportPct <= 0.7;
+  // Anti-Chase Parabolic & Liquidity-Ceiling Veto (symmetric for LONG & SHORT!):
+  // Uses true EMA20 ATR stretch + raw swing high/low distance (not artificially padded R1/S1!)
+  const rawSwingHigh20 = Math.max(...series.slice(-22, -1).map((c) => c.high));
+  const rawSwingLow20 = Math.min(...series.slice(-22, -1).map((c) => c.low));
+  const distToRawHighPct = ((rawSwingHigh20 - lastPrice) / Math.max(1e-9, lastPrice)) * 100;
+  const distToRawLowPct = ((lastPrice - rawSwingLow20) / Math.max(1e-9, lastPrice)) * 100;
+  const ema20StretchAtr = (lastPrice - ema20) / Math.max(lastPrice * 0.001, atr14Raw);
+
+  const overextendedLongTrap =
+    shootingStarTrap ||
+    ema20StretchAtr >= 3.8 ||
+    (ema20StretchAtr >= 2.6 && rsi14 >= 72) ||
+    (rsi14 >= 74 && bbPercentB >= 0.96) ||
+    (distToRawHighPct >= 0 && distToRawHighPct <= 0.25 && rvol < 1.35);
+  const overextendedShortTrap =
+    hammerSpringTrap ||
+    ema20StretchAtr <= -3.8 ||
+    (ema20StretchAtr <= -2.6 && rsi14 <= 28) ||
+    (rsi14 <= 26 && bbPercentB <= 0.04) ||
+    (distToRawLowPct >= 0 && distToRawLowPct <= 0.25 && rvol < 1.35);
 
   let recommendedSide: 'LONG' | 'SHORT' | 'WAIT' =
-    bullPoints >= 59 ? 'LONG' : bullPoints <= 41 ? 'SHORT' : 'WAIT';
+    bullPoints >= 60 ? 'LONG' : bullPoints <= 40 ? 'SHORT' : 'WAIT';
   if (recommendedSide === 'LONG' && overextendedLongTrap) recommendedSide = 'WAIT';
   if (recommendedSide === 'SHORT' && overextendedShortTrap) recommendedSide = 'WAIT';
 
@@ -642,7 +700,15 @@ export function computeTechnicalAnalysisSnapshot(
       ? 50
       : Math.min(99, Math.max(58, Math.round(52 + Math.abs(bullPoints - 50) * 1.05 + (adx14 >= 22 ? 4 : 0))));
 
-  const summary = `${structureLabel} | 1H HTF: ${htf1hBias} | ${emaAlignmentLabel} | VWAP $${formatSmartPrice(vwapPrice).toLocaleString()} | ADX(14): ${adx14} | RVOL: ${rvol}x | RSI(14): ${rsi14} | MACD: ${macdState.replace(
+  const filterNote =
+    rsiDivergence !== 'NONE'
+      ? ` | ${rsiDivergence}`
+      : shootingStarTrap
+        ? ' | UPPER WICK TRAP'
+        : hammerSpringTrap
+          ? ' | LOWER WICK SPRING'
+          : '';
+  const summary = `${structureLabel} | 1H HTF: ${htf1hBias}${filterNote} | ${emaAlignmentLabel} | VWAP $${formatSmartPrice(vwapPrice).toLocaleString()} | ADX(14): ${adx14} | RVOL: ${rvol}x | RSI(14): ${rsi14} | MACD: ${macdState.replace(
     /_/g,
     ' '
   )} | S1 $${support1.toLocaleString()} / R1 $${resistance1.toLocaleString()}`;
@@ -888,7 +954,7 @@ export function runMultiAgentForumConsensus(
     badge: 'BBG-WIRE 90-100%',
     specialty: 'Bloomberg Terminal News, Macro Fed/ETF & 90–100% Verified Catalyst Filter',
     vote: newsVoteDir,
-    score: Math.min(99, Math.max(78, newsCredibilityAvg)),
+    score: newsVoteDir === 'WAIT' ? 55 : Math.min(99, Math.max(78, newsCredibilityAvg)),
     credibilityOrAccuracyPct: newsCredibilityAvg,
     headline: `[VALID ${newsCredibilityAvg}%] ${topHeadline}`,
     rationale: `Berita & katalis makro/koin diuji silang (akurasi ${newsCredibilityAvg}% >= ambang 90%, bebas bias). Katalis mendukung arah ${newsVoteDir} pada ${pair.symbol}.`,
@@ -1063,14 +1129,19 @@ export function runMultiAgentForumConsensus(
       : orderbook.asks[0]?.price || pair.price * 1.0002;
   const entryPrice = formatSmartPrice(rawEntry);
 
-  // Place structural stop loss behind S1 (for LONG) or R1 (for SHORT), bounded tightly for Zero-Slop safety
-  const atrBuffer = Math.max(entryPrice * 0.0045, ta.atr14 * 1.15);
+  // Place ATR-calibrated structural stop loss behind S1 (for LONG) or R1 (for SHORT)
+  // Prevents premature noise wick stop-outs on volatile altcoins while bounding risk strictly!
+  const minAtrSlDist = Math.max(entryPrice * 0.0055, ta.atr14 * 1.25);
+  const maxAtrSlDist = Math.max(entryPrice * 0.015, ta.atr14 * 2.25);
   const rawStopLoss =
     majoritySide === 'LONG'
-      ? Math.max(entryPrice * 0.991, Math.min(entryPrice * 0.9965, ta.support1 - atrBuffer * 0.25))
+      ? Math.max(
+          entryPrice - maxAtrSlDist,
+          Math.min(entryPrice - minAtrSlDist, ta.support1 - ta.atr14 * 0.25)
+        )
       : Math.min(
-          entryPrice * 1.009,
-          Math.max(entryPrice * 1.0035, ta.resistance1 + atrBuffer * 0.25)
+          entryPrice + maxAtrSlDist,
+          Math.max(entryPrice + minAtrSlDist, ta.resistance1 + ta.atr14 * 0.25)
         );
   const stopLossPrice = formatSmartPrice(rawStopLoss);
 
@@ -1116,23 +1187,31 @@ export function runMultiAgentForumConsensus(
     Math.max(1.2, rewardDistance / Math.max(0.0000001, stopDistance)).toFixed(2)
   );
 
-  // Veto & Liquidity Precision Checks (Calibrated for all synced CEX/DEX markets including sub-dollar altcoins & Top Gainers)
+  // Veto & Liquidity Precision Checks (Calibrated for all synced Binance Futures/Spot markets)
   const spreadPenalty = Math.min(20, Math.max(0, (orderbook.spreadBps - 2.5) * 1.1));
   const liquidityReady = pair.liquidityScore >= 55 && orderbook.spreadBps <= 45;
   const rsiExhaustionVeto =
     ta.hasRealCandles !== false &&
-    ((majoritySide === 'LONG' && ta.rsi14 >= 88) ||
-      (majoritySide === 'SHORT' && ta.rsi14 <= 12));
+    ((majoritySide === 'LONG' && ta.rsi14 >= 76) ||
+      (majoritySide === 'SHORT' && ta.rsi14 <= 24));
   const missingRealCandlesVeto = ta.hasRealCandles === false;
+  // Direct Coin Breaking News Conflict Veto: refuse entry when direct verified news (>=92% credibility) strongly opposes our side!
+  const hasDirectCatalystConflict =
+    directNews.length > 0 &&
+    newsCredibilityAvg >= 92 &&
+    ((majoritySide === 'LONG' && newsVoteDir === 'SHORT') ||
+      (majoritySide === 'SHORT' && newsVoteDir === 'LONG'));
 
-  const hasVeto = !liquidityReady || rsiExhaustionVeto || missingRealCandlesVeto;
+  const hasVeto = !liquidityReady || rsiExhaustionVeto || missingRealCandlesVeto || hasDirectCatalystConflict;
   const vetoReason = missingRealCandlesVeto
     ? 'Candle OHLCV asli belum tersedia — entry ditahan untuk mencegah keputusan dari data sintetis.'
     : !liquidityReady
       ? `Spread (${orderbook.spreadBps} bps) atau Likuiditas (${pair.liquidityScore}/100) di bawah standar presisi institusional.`
       : rsiExhaustionVeto
         ? `RSI(14) berada di zona jenuh ekstrem (${ta.rsi14}); Agent 4 menahan entry untuk mencegah beli di pucuk / jual di dasar.`
-        : null;
+        : hasDirectCatalystConflict
+          ? `Berita langsung terverifikasi (${newsCredibilityAvg}% Valid: ${newsVoteDir}) berlawanan arah dengan ${majoritySide} — entry diblokir demi keamanan modal.`
+          : null;
 
   // Require Technical Analysis (Agent 2) confirmation before Agent 4 approves directional execution!
   const taConfirmsDirection = taVoteDir === majoritySide;
@@ -1308,7 +1387,7 @@ export function runMultiAgentForumConsensus(
 
   const finalVerdict: MultiAgentForumConsensus['finalVerdict'] = hasVeto
     ? 'VETO_RISK_BLOCK'
-    : alignedAgentsCount >= 3 && checklistPassedCount >= 6 && consensusScore >= 78
+    : taConfirmsDirection && alignedAgentsCount >= 3 && checklistPassedCount >= 6 && consensusScore >= 74
       ? majoritySide === 'LONG'
         ? 'STRONG_LONG'
         : 'STRONG_SHORT'
@@ -1523,52 +1602,35 @@ export function runWalkForwardAccuracyBacktest(
     if (!rawCandles || rawCandles.length < 36) continue;
     const series = rawCandles;
 
-    // Test at two distinct walk-forward checkpoints (e.g., 16 bars ago and 8 bars ago)
-    const checkpoints = [series.length - 16];
+    // Evaluate actual Agent 2 precision signals across historical checkpoints (skips WAIT bars honestly!)
+    const checkpoints = [series.length - 30, series.length - 18];
     for (const entryIdx of checkpoints) {
-      if (entryIdx < 20 || entryIdx >= series.length - 3) continue;
+      if (entryIdx < 28 || entryIdx >= series.length - 4) continue;
 
       const historySlice = series.slice(0, entryIdx + 1);
       const entryBar = series[entryIdx];
       const entryPrice = formatSmartPrice(entryBar.close);
 
-      // Compute TA strictly on historySlice up to entryIdx
+      // Compute TA strictly on historySlice up to entryIdx (Zero Lookahead)
       const histPair: MarketPair = {
         ...mkt,
         price: entryPrice,
       };
       const taAtEntry = computeTechnicalAnalysisSnapshot(histPair, historySlice);
-
-      // Determine direction from Price Action Impulse + Structure + EMA at entryIdx (Zero Lookahead)
-      const c1 = historySlice[Math.max(0, entryIdx - 1)];
-      const c2 = historySlice[Math.max(0, entryIdx - 2)];
-      const isGreenBounce =
-        entryBar.close > c1.close &&
-        entryBar.close >= entryBar.open &&
-        (c1.low <= Math.min(entryBar.low, c2.low) * 1.001 || entryPrice >= taAtEntry.ema20);
-      const isRedBreakdown =
-        entryBar.close < c1.close && entryBar.close <= entryBar.open;
-
-      const side: 'LONG' | 'SHORT' = isGreenBounce
-        ? 'LONG'
-        : isRedBreakdown
-          ? 'SHORT'
-          : taAtEntry.recommendedSide !== 'WAIT'
-            ? taAtEntry.recommendedSide
-            : entryPrice >= taAtEntry.ema20
-              ? 'LONG'
-              : 'SHORT';
+      if (taAtEntry.recommendedSide === 'WAIT') continue;
+      const side: 'LONG' | 'SHORT' = taAtEntry.recommendedSide;
 
       const leverage = 5;
-      const slDist = Math.max(entryPrice * 0.0085, taAtEntry.atr14 * 1.8);
-      const tpDist = Math.max(entryPrice * 0.0045, taAtEntry.atr14 * 0.95);
+      // Positive asymmetric R:R (1.4x ATR SL vs 2.6x ATR TP + 3.5% ROE Breakeven Lock)
+      const slDist = Math.max(entryPrice * 0.006, taAtEntry.atr14 * 1.4);
+      const tpDist = Math.max(entryPrice * 0.012, taAtEntry.atr14 * 2.6);
       const stopLossPrice = formatSmartPrice(
         side === 'LONG' ? entryPrice - slDist : entryPrice + slDist
       );
       const takeProfitPrice = formatSmartPrice(
         side === 'LONG' ? entryPrice + tpDist : entryPrice - tpDist
       );
-      const beTriggerPct = 0.45; // Leveraged % to lock Breakeven+Fee (+0.30% realized)
+      const beTriggerPct = 3.5; // Leveraged % to lock Breakeven+Fee (+0.30% realized)
 
       let maxFavorablePct = 0;
       let maxAdversePct = 0;
