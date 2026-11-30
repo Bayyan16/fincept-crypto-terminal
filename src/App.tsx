@@ -219,6 +219,7 @@ export function App({
   const beStopSubmittedIdsRef = useRef<Set<string>>(new Set());
   const closingPositionIdsRef = useRef<Set<string>>(new Set());
   const entryInFlightSymbolsRef = useRef<Set<string>>(new Set());
+  const symbolCooldownUntilRef = useRef<Map<string, number>>(new Map());
   const autonomousEntryInFlightRef = useRef<boolean>(false);
   const [hunterRetryTick, setHunterRetryTick] = useState<number>(0);
   const positionsRef = useRef<AgentPosition[]>(INITIAL_AGENT_POSITIONS);
@@ -1138,6 +1139,55 @@ export function App({
     };
   }, [activePair.symbol, activePair.hlCoin, activePair.binanceSymbol, executionEnv]);
 
+  // 3B. Open-Position Live Binance L2 Orderbook Watcher
+  // Keeps live Binance L2 OBI, spread, and book depth fresh for EVERY open position (even when not the active chart!)
+  // so Skill 6 (Auto Take-Profit / Trailing Profit-Lock / Auto Cut-Loss) never defends a position blind!
+  const nonActiveOpenSymbolsKey = envPositions
+    .filter((p) => p.symbol !== activePair.symbol)
+    .map((p) => `${p.symbol}:${p.binanceSymbol || ''}`)
+    .sort()
+    .join('|');
+  useEffect(() => {
+    if (!nonActiveOpenSymbolsKey) return;
+    let mounted = true;
+    const isTestnetBook = executionEnv === 'EXCHANGE_TESTNET';
+    const syncOpenPositionBooks = async () => {
+      const openList = positionsRef.current.filter(
+        (p) => resolveRecordExecutionEnv(p) === executionEnv && p.symbol !== activePair.symbol
+      );
+      for (const pos of openList.slice(0, 4)) {
+        if (!mounted) return;
+        const mkt = marketsRef.current.find((m) => m.symbol === pos.symbol);
+        const hlCoin = mkt?.hlCoin || pos.symbol.split('-')[0];
+        const binSym = pos.binanceSymbol || mkt?.binanceSymbol || `${hlCoin.replace(/^k(?=[A-Z]{2,})/, '')}USDT`;
+        const posBook = await fetchBackendRealOrderbook(hlCoin, binSym, isTestnetBook);
+        if (!mounted || !posBook || !posBook.bids.length || !posBook.asks.length) continue;
+        setMarkets((prev) =>
+          prev.map((m) =>
+            m.symbol === pos.symbol
+              ? {
+                  ...m,
+                  spreadBps: posBook.spreadBps,
+                  obiScore: Number((posBook.obiPercent / 100).toFixed(2)),
+                  hasRealOrderbook: true,
+                  depthPlusMinusHalfPctUsd:
+                    posBook.depthHalfPctUsd && posBook.depthHalfPctUsd > 0
+                      ? posBook.depthHalfPctUsd
+                      : m.depthPlusMinusHalfPctUsd,
+                }
+              : m
+          )
+        );
+      }
+    };
+    void syncOpenPositionBooks();
+    const timer = setInterval(syncOpenPositionBooks, 3500);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, [nonActiveOpenSymbolsKey, activePair.symbol, executionEnv]);
+
   const dispatchRealProtectiveStop = async (
     pos: AgentPosition,
     targetStopPrice: number,
@@ -1313,13 +1363,19 @@ export function App({
           const posEnv = resolveRecordExecutionEnv(pos);
           const posWhales = posEnv === 'PAPER_SANDBOX' ? liveWhaleTxs : effectiveWhaleTxsRef.current;
           const posNews = posEnv === 'PAPER_SANDBOX' ? verifiedNewsRef.current : effectiveVerifiedNewsRef.current;
+          const posBaseCoin = pos.symbol.split('-')[0];
+          const posCandles =
+            candlesMapRef.current[`${pos.symbol}_15m`] ||
+            candlesMapRef.current[`${pos.symbol}_5m`] ||
+            candlesMapRef.current[mkt?.hlCoin || posBaseCoin];
           const deepEval = evaluateActivePositionDeepIntelligence(
             updatedBase,
             mkt,
             posWhales,
             autoTakeProfitTriggerPct,
             maxMicroLossScratchPct,
-            posNews
+            posNews,
+            posCandles
           );
 
           return {
@@ -1989,8 +2045,15 @@ export function App({
           ? 'Belum ada kandidat dengan candle OHLCV asli + konsensus >= 3/4 agent bebas Veto.'
           : null;
 
+      const nowMs = Date.now();
       for (const cand of orderedCandidates) {
         if (entryInFlightSymbolsRef.current.has(cand.market.symbol)) continue;
+        const cooldownUntil = symbolCooldownUntilRef.current.get(cand.market.symbol) || 0;
+        if (cooldownUntil > nowMs) {
+          const remainSec = Math.ceil((cooldownUntil - nowMs) / 1000);
+          lastSkipReason = `${cand.market.symbol} dalam masa cooldown anti-whipsaw (${remainSec} dtk lagi setelah cut-loss).`;
+          continue;
+        }
         if (!cand.market.isLiveSynced) {
           lastSkipReason = `${cand.market.symbol} belum tersinkronisasi harga live.`;
           continue;
@@ -2595,6 +2658,10 @@ export function App({
       rlsOwnership.rlsOwnerScope
     );
 
+    if (mode === 'SCRATCH' || finalPnlUsd < 0) {
+      // Anti-revenge-trading 5-minute cooldown per symbol after any cut-loss exit
+      symbolCooldownUntilRef.current.set(pos.symbol, Date.now() + 5 * 60_000);
+    }
     setLastClosedSymbol(pos.symbol);
     setClosedTrades((prev) => [closedItem, ...prev]);
     setPositions((prev) => prev.filter((p) => p.id !== pos.id));

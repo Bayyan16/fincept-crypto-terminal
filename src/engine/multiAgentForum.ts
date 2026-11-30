@@ -539,6 +539,28 @@ export function computeTechnicalAnalysisSnapshot(
     series.slice(-2).reduce((a, c) => a + Math.max(0, Number(c.volume) || 0), 0) / 2;
   const rvol = avgVol20 > 0 ? Number((recentVol2 / avgVol20).toFixed(2)) : 1;
 
+  // 6B. Higher-Timeframe (1H) Trend Alignment — resamples every 4x15m candles into authentic 1H bars (zero extra API latency)
+  // Prevents counter-trend 15m bull/bear traps against a strong 1H macro impulse!
+  let htf1hBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+  if (series.length >= 24) {
+    const htfCloses: number[] = [];
+    for (let i = 3; i < series.length; i += 4) {
+      htfCloses.push(series[i].close);
+    }
+    if (htfCloses.length >= 6) {
+      const htfEmaFast = computeEmaSeries(htfCloses, Math.min(8, htfCloses.length));
+      const htfEmaSlow = computeEmaSeries(htfCloses, Math.min(20, htfCloses.length));
+      const fastNow = htfEmaFast[htfEmaFast.length - 1];
+      const slowNow = htfEmaSlow[htfEmaSlow.length - 1];
+      const fastPrev = htfEmaFast[Math.max(0, htfEmaFast.length - 2)];
+      if (lastPrice > fastNow && fastNow > slowNow * 1.0008 && fastNow >= fastPrev) {
+        htf1hBias = 'BULLISH';
+      } else if (lastPrice < fastNow && fastNow < slowNow * 0.9992 && fastNow <= fastPrev) {
+        htf1hBias = 'BEARISH';
+      }
+    }
+  }
+
   // Immediate Price Action Impulse (confirmation factor, NEVER overrides full counter-trend structure!)
   const lastBar = series[series.length - 1];
   const prevBar1 = series[Math.max(0, series.length - 2)];
@@ -561,6 +583,18 @@ export function computeTechnicalAnalysisSnapshot(
   else if (priceActionStructure === 'BULLISH_CHOCH_REVERSAL') bullPoints += 7;
   else if (priceActionStructure === 'BEARISH_BOS_LH_LL') bullPoints -= 11;
   else if (priceActionStructure === 'BEARISH_CHOCH_REVERSAL') bullPoints -= 7;
+
+  // Higher-Timeframe (1H) Trend Alignment: boost with-trend, penalize counter-trend traps
+  if (htf1hBias === 'BULLISH') {
+    bullPoints += bullPoints >= 50 ? 7 : 9;
+  } else if (htf1hBias === 'BEARISH') {
+    bullPoints -= bullPoints <= 50 ? 7 : 9;
+  }
+
+  // Funding Rate Crowding Protection: penalize crowded squeeze zones (>= +0.05% LONG / <= -0.05% SHORT)
+  const fr = Number(pair.fundingRate || 0);
+  if (fr >= 0.05 && bullPoints > 50) bullPoints -= 6;
+  else if (fr <= -0.05 && bullPoints < 50) bullPoints += 6;
 
   // VWAP institutional control
   if (aboveVwap) bullPoints += 6;
@@ -608,7 +642,7 @@ export function computeTechnicalAnalysisSnapshot(
       ? 50
       : Math.min(99, Math.max(58, Math.round(52 + Math.abs(bullPoints - 50) * 1.05 + (adx14 >= 22 ? 4 : 0))));
 
-  const summary = `${structureLabel} | ${emaAlignmentLabel} | VWAP $${formatSmartPrice(vwapPrice).toLocaleString()} | ADX(14): ${adx14} | RVOL: ${rvol}x | RSI(14): ${rsi14} | MACD: ${macdState.replace(
+  const summary = `${structureLabel} | 1H HTF: ${htf1hBias} | ${emaAlignmentLabel} | VWAP $${formatSmartPrice(vwapPrice).toLocaleString()} | ADX(14): ${adx14} | RVOL: ${rvol}x | RSI(14): ${rsi14} | MACD: ${macdState.replace(
     /_/g,
     ' '
   )} | S1 $${support1.toLocaleString()} / R1 $${resistance1.toLocaleString()}`;
@@ -1050,19 +1084,20 @@ export function runMultiAgentForumConsensus(
   const activeTargetLeverage =
     prelimAvgScore >= 92 ? 8 : prelimAvgScore >= 88 ? 7 : prelimAvgScore >= 84 ? 6 : 5;
 
-  // MANDATORY POLICY: Minimum Take Profit >= +50% ROI (TP1), Maximum Uncapped (∞) until Agent decides optimal exit ratio (TP2)
-  const stopDistance = Math.max(entryPrice * 0.0025, Math.abs(entryPrice - stopLossPrice));
+  // Realistic Institutional ATR + Structure Risk/Reward Targets (TP1 = 2.4R-3.2R structural target, TP2 = Trailing Runner 4.5R+)
+  const stopDistance = Math.max(entryPrice * 0.004, Math.abs(entryPrice - stopLossPrice));
+  const structuralTargetDist =
+    majoritySide === 'LONG'
+      ? Math.max(0, ta.resistance1 - entryPrice)
+      : Math.max(0, entryPrice - ta.support1);
   const minTp1MoveDist = Math.max(
-    entryPrice * (0.5 / activeTargetLeverage),
-    stopDistance * 4.5
-  );
-  // Dynamic Uncapped Agent Decision Ratio (e.g., +115% to +210%+ ROI based on multi-agent momentum, no upper cap)
-  const dynamicUncappedRoiDecimal = Number(
-    (1.15 + Math.max(0, prelimAvgScore - 78) * 0.045).toFixed(2)
+    stopDistance * 2.4,
+    structuralTargetDist * 1.15,
+    entryPrice * (0.16 / Math.max(1, activeTargetLeverage))
   );
   const uncappedTp2MoveDist = Math.max(
-    entryPrice * (dynamicUncappedRoiDecimal / activeTargetLeverage),
-    stopDistance * 8.5
+    minTp1MoveDist * 1.85,
+    stopDistance * 4.5
   );
 
   const takeProfit1 = formatSmartPrice(
@@ -1076,9 +1111,9 @@ export function runMultiAgentForumConsensus(
       : Math.max(entryPrice * 0.2, entryPrice - uncappedTp2MoveDist)
   );
 
-  const rewardDistance = Math.abs(takeProfit2 - entryPrice);
+  const rewardDistance = Math.abs(takeProfit1 - entryPrice);
   const riskRewardRatio = Number(
-    Math.max(5.0, rewardDistance / Math.max(0.0000001, stopDistance)).toFixed(2)
+    Math.max(1.2, rewardDistance / Math.max(0.0000001, stopDistance)).toFixed(2)
   );
 
   // Veto & Liquidity Precision Checks (Calibrated for all synced CEX/DEX markets including sub-dollar altcoins & Top Gainers)
@@ -1244,9 +1279,9 @@ export function runMultiAgentForumConsensus(
     },
     {
       id: 'chk-rr-be',
-      label: '8. Min TP >= +50% ROI & Uncapped Trail (∞)',
+      label: '8. Risk/Reward >= 2.0R & Trailing Profit-Lock',
       passed: riskRewardRatio >= 2.0 && !hasVeto,
-      valueText: `Min +50% → +${Math.round(dynamicUncappedRoiDecimal * 100)}%/∞ (R:R 1:${riskRewardRatio})`,
+      valueText: `TP1 $${takeProfit1.toLocaleString()} / Trail $${takeProfit2.toLocaleString()} (R:R 1:${riskRewardRatio})`,
       agentOwner: 'EXECUTION_PRECISION',
     },
   ];

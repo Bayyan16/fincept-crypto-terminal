@@ -490,15 +490,58 @@ test.describe('Issues #46-#51 End-to-End Real-Money Integrity & Automation Contr
         []
       );
 
+      // 4. Higher-Timeframe (1H) alignment is computed & embedded in TA summary, and Smart RSI Peak Exhaustion locks profit near top
+      const rallyCandles = Array.from({ length: 48 }, (_, i) => {
+        const px = 100 + i * 0.9;
+        return {
+          time: Date.now() - (48 - i) * 900_000,
+          label: `R${i}`,
+          open: px - 0.3,
+          high: px + 0.4,
+          low: px - 0.4,
+          close: px,
+          volume: 600_000,
+          cvd: i < 44 ? i * 120_000 : 44 * 120_000 - (i - 44) * 30_000, // fading taker CVD at peak
+        };
+      });
+      const rallyMkt = { ...weakMkt, price: rallyCandles[rallyCandles.length - 1].close, obiScore: 0.05, cvdDelta15mUsd: 10_000, whaleNetFlow1hUsd: 20_000, change24h: 8.5 };
+      const rallyTa = forum.computeTechnicalAnalysisSnapshot(rallyMkt, rallyCandles);
+      const rsiPeakExit = skills.evaluateActivePositionDeepIntelligence(
+        {
+          id: 'pos-peak-1',
+          symbol: 'SOL-PERP',
+          side: 'LONG',
+          entryPrice: 138,
+          currentPrice: rallyMkt.price,
+          sizeUsd: 28,
+          leverage: 5,
+          unrealizedPnlPct: 10.5,
+          unrealizedPnlUsd: 0.59,
+          peakPnlPct: 11.2,
+        },
+        rallyMkt,
+        [],
+        16,
+        -5.5,
+        [],
+        rallyCandles
+      );
+
       return {
         counterTrendSide: taSnap.recommendedSide,
+        counterTrendSummary: taSnap.summary,
         trailingDecision: trailingEval.decision,
         cutDecision: cutEval.decision,
+        rallyHtfSummary: rallyTa.summary,
+        rsiPeakDecision: rsiPeakExit.decision,
       };
     });
 
     expect(evalRes.counterTrendSide).not.toBe('LONG');
+    expect(evalRes.counterTrendSummary).toContain('1H HTF: BEARISH');
+    expect(evalRes.rallyHtfSummary).toContain('1H HTF: BULLISH');
     expect(evalRes.trailingDecision).toBe('AUTO_TAKE_PROFIT_NOW');
     expect(evalRes.cutDecision).toBe('AUTO_CUT_INVALIDATED');
+    expect(evalRes.rsiPeakDecision).toBe('AUTO_TAKE_PROFIT_NOW');
   });
 });

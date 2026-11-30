@@ -455,7 +455,8 @@ export function evaluateActivePositionDeepIntelligence(
   recentWhales: WhaleTransaction[],
   autoTakeProfitTriggerPct = 50,
   maxMicroLossScratchPct = -0.95,
-  verifiedNews: VerifiedNewsItem[] = []
+  verifiedNews: VerifiedNewsItem[] = [],
+  positionCandles?: CandlePoint[]
 ): DeepPositionEvaluation {
   if (!market) {
     return {
@@ -537,8 +538,54 @@ export function evaluateActivePositionDeepIntelligence(
     Math.max(12, Math.min(98, 56 + signedChange24h * 6.5 + fundingHealth + newsDelta))
   );
 
-  const compositeScore = Math.round(
-    orderbookDefenseScore * 0.4 + whaleConvictionScore * 0.38 + sentimentScore * 0.22
+  // 4. Live Binance Candle Structure & Taker CVD Reversal Guard (when real candles exist for this open position)
+  let taReversalPenalty = 0;
+  let taPeakExhaustion = false;
+  let taStructureNote = '';
+  if (Array.isArray(positionCandles) && positionCandles.length >= 24) {
+    const posTa = computeTechnicalAnalysisSnapshot(market, positionCandles);
+    const lb = 4;
+    const lastC = positionCandles[positionCandles.length - 1];
+    const baseC = positionCandles[positionCandles.length - 1 - lb];
+    const recentVol = positionCandles
+      .slice(-lb)
+      .reduce((s, c) => s + Math.max(0, Number(c.volume || 0)), 0);
+    const takerDelta = Number(lastC.cvd || 0) - Number(baseC.cvd || 0);
+    const signedTakerImb = recentVol > 0 ? (takerDelta / recentVol) * dirSign : 0;
+
+    // Detect clean structural breakdown against our open position
+    const taOpposite =
+      (isLong && posTa.recommendedSide === 'SHORT') ||
+      (!isLong && posTa.recommendedSide === 'LONG');
+    const emaBrokenAgainst =
+      (isLong && market.price < posTa.ema20 * 0.997 && posTa.macdHistogram < 0) ||
+      (!isLong && market.price > posTa.ema20 * 1.003 && posTa.macdHistogram > 0);
+    if (taOpposite && emaBrokenAgainst && signedTakerImb <= -0.10) {
+      taReversalPenalty = 18;
+      taStructureNote = ` | TA Reversal (${posTa.structureLabel}, RSI ${posTa.rsi14}, Taker Flow berbalik)`;
+    } else if (emaBrokenAgainst && signedTakerImb <= -0.15) {
+      taReversalPenalty = 10;
+      taStructureNote = ` | EMA20 & Taker CVD melemah`;
+    }
+
+    // Detect profit peak exhaustion (RSI extreme + fading momentum) so we bank profit near top/bottom!
+    if (
+      (isLong && posTa.rsi14 >= 78 && posTa.macdState !== 'BULLISH_CROSS' && signedTakerImb <= 0.05) ||
+      (!isLong && posTa.rsi14 <= 22 && posTa.macdState !== 'BEARISH_CROSS' && signedTakerImb <= 0.05)
+    ) {
+      taPeakExhaustion = true;
+      taStructureNote = ` | RSI Peak Exhaustion (${posTa.rsi14})`;
+    }
+  }
+
+  const compositeScore = Math.max(
+    10,
+    Math.round(
+      orderbookDefenseScore * 0.4 +
+        whaleConvictionScore * 0.38 +
+        sentimentScore * 0.22 -
+        taReversalPenalty
+    )
   );
 
   const marketSentimentLabel =
@@ -606,8 +653,10 @@ export function evaluateActivePositionDeepIntelligence(
     pos.unrealizedPnlPct >= 4.0 &&
     pos.unrealizedPnlPct <= pos.peakPnlPct * 0.68 &&
     (compositeScore < 50 || (orderbookDefenseScore < 44 && whaleConvictionScore < 48));
+  const hasRsiPeakLock =
+    taPeakExhaustion && pos.unrealizedPnlPct >= Math.max(8, minTpFloorPct * 0.55);
 
-  if (hasMidPeakReversal) {
+  if (hasMidPeakReversal || hasRsiPeakLock) {
     return {
       decision: 'AUTO_TAKE_PROFIT_NOW',
       orderbookDefenseScore,
@@ -615,7 +664,9 @@ export function evaluateActivePositionDeepIntelligence(
       sentimentScore,
       compositeScore,
       marketSentimentLabel,
-      reason: `SHARP TRAILING PROFIT-LOCK (+${pos.unrealizedPnlPct}% dari puncak +${pos.peakPnlPct}%): Momentum OB/Whale melemah (${compositeScore}/100). Mengamankan profit riil sebelum reversal!`,
+      reason: hasRsiPeakLock
+        ? `SMART RSI PEAK PROFIT-LOCK (+${pos.unrealizedPnlPct}%): Momentum jenuh ekstrem${taStructureNote}. Mengunci profit dekat puncak sebelum reversal!`
+        : `SHARP TRAILING PROFIT-LOCK (+${pos.unrealizedPnlPct}% dari puncak +${pos.peakPnlPct}%): Momentum OB/Whale melemah (${compositeScore}/100)${taStructureNote}. Mengamankan profit riil sebelum reversal!`,
     };
   }
 
