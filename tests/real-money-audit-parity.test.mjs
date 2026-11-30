@@ -16,6 +16,8 @@ import {
   buildJupiterSwapTransaction,
   classifyMacroNewsSentiment,
   executeRealExchangeOrder,
+  getBinanceSynchronizedSnapshot,
+  getRealAggregatedOrderbook,
   verifyAndFetchAccountBalance,
 } from '../backend/exchangeGateway.mjs';
 import { resetRlsRateLimitersForTest } from '../backend/rlsSecurityGuard.mjs';
@@ -469,4 +471,225 @@ test('Macro News Sentiment Classifier accurately flags regulatory freezes/breach
     classifyMacroNewsSentiment("Spain's De Cos Set to Succeed Lagarde as ECB President"),
     'NEUTRAL'
   );
+});
+
+test('End-to-End Binance-Only Sync: binanceOnly L2 orderbook and Binance snapshot query ONLY Binance & BSC without cross-exchange drift', async () => {
+  const origFetch = globalThis.fetch;
+  const calledUrls = [];
+
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      calledUrls.push(u);
+      if (u.includes('fapi.binance.com/fapi/v1/depth')) {
+        const bids = Array.from({ length: 25 }, (_, i) => [String(60500 - i * 1.5), String(1.2 + i * 0.1)]);
+        const asks = Array.from({ length: 25 }, (_, i) => [String(60501 + i * 1.5), String(1.1 + i * 0.1)]);
+        return new Response(JSON.stringify({ bids, asks }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('fapi.binance.com/fapi/v1/ticker/24hr')) {
+        return new Response(
+          JSON.stringify([
+            {
+              symbol: 'SOLUSDT',
+              lastPrice: '148.50',
+              priceChangePercent: '4.25',
+              highPrice: '151.00',
+              lowPrice: '141.20',
+              quoteVolume: '1850000000',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('fapi.binance.com/fapi/v1/premiumIndex')) {
+        return new Response(
+          JSON.stringify([
+            {
+              symbol: 'SOLUSDT',
+              markPrice: '148.52',
+              indexPrice: '148.51',
+              lastFundingRate: '0.00010000',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('api.binance.com/api/v3/ticker/24hr')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('fapi.binance.com/fapi/v1/aggTrades')) {
+        return new Response(
+          JSON.stringify([
+            { a: 9912345, p: '148.52', q: '450', T: Date.now(), m: false },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('fapi.binance.com/fapi/v1/openInterest')) {
+        return new Response(JSON.stringify({ openInterest: '2500000' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('bsc')) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { number: '0x2b10000', timestamp: '0x692a0000', transactions: [] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      // RSS feeds
+      return new Response('<rss><channel></channel></rss>', {
+        status: 200,
+        headers: { 'Content-Type': 'application/xml' },
+      });
+    };
+
+    const book = await getRealAggregatedOrderbook('SOL', 'SOLUSDT', false, { binanceOnly: true });
+    assert.equal(book.ok, true);
+    assert.equal(book.primaryVenue, 'BINANCE');
+    assert.equal(book.binanceSynced, true);
+    assert.equal(book.bids.length, 20);
+    assert.equal(book.asks.length, 20);
+    assert.ok(book.bids[0].price < book.asks[0].price);
+    assert.ok(book.bids.every((b) => b.exchange === 'BINANCE'));
+
+    const snap = await getBinanceSynchronizedSnapshot(false);
+    assert.equal(snap.binanceSynced, true);
+    assert.equal(snap.dataSource, 'BINANCE_MAINNET_END_TO_END');
+    assert.equal(snap.hlAssets.SOL.price, 148.52);
+    assert.equal(snap.hlAssets.SOL.fundingRate, 0.01);
+    assert.ok(snap.realOnChainTrades.some((t) => t.exchange === 'BINANCE' && t.direction === 'BULLISH'));
+    // Strictly never hit Hyperliquid, Bybit, OKX, or DexScreener during Binance-only sync!
+    assert.ok(
+      calledUrls.every(
+        (u) => !u.includes('hyperliquid') && !u.includes('bybit') && !u.includes('okx') && !u.includes('dexscreener')
+      )
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Autonomous Binance Execution: recovers cleanly from -5022 Post-Only GTX rejection on fast breakout and executes arbitrary altcoins (1000BONKUSDT)', async () => {
+  resetRlsRateLimitersForTest();
+  const origFetch = globalThis.fetch;
+  let orderAttempts = 0;
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/fapi/v1/time')) {
+        return new Response(JSON.stringify({ serverTime: Date.now() }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/fapi/v1/exchangeInfo')) {
+        return new Response(
+          JSON.stringify({
+            symbols: [
+              {
+                symbol: '1000BONKUSDT',
+                filters: [
+                  { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1' },
+                  { filterType: 'PRICE_FILTER', tickSize: '0.00001' },
+                  { filterType: 'MIN_NOTIONAL', notional: '5' },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('/fapi/v1/leverage')) {
+        return new Response(JSON.stringify({ leverage: 5, symbol: '1000BONKUSDT' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/fapi/v1/ticker/price') || u.includes('/fapi/v1/premiumIndex')) {
+        return new Response(JSON.stringify({ symbol: '1000BONKUSDT', price: '0.02500', markPrice: '0.02500' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/fapi/v1/order') && init?.method === 'POST') {
+        orderAttempts++;
+        if (u.includes('timeInForce=GTX')) {
+          return new Response(
+            JSON.stringify({ code: -5022, msg: 'Due to the order could not be executed as maker, the Post Only order will be rejected.' }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            orderId: 778899001,
+            symbol: '1000BONKUSDT',
+            status: 'FILLED',
+            executedQty: '1120',
+            avgPrice: '0.02500',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    // 1. Without allowMarketFallbackOnGtxReject, -5022 stays rejected cleanly
+    const strictReject = await executeRealExchangeOrder({
+      exchange: 'BINANCE',
+      symbol: 'BONK-PERP',
+      binanceSymbol: '1000BONKUSDT',
+      side: 'LONG',
+      orderPurpose: 'ENTRY_MAKER',
+      sizeUsd: 28,
+      price: 0.025,
+      leverage: 5,
+      makerOnly: true,
+      allowMarketFallbackOnGtxReject: false,
+      marketType: 'PERP',
+      venueMode: 'FUTURES',
+      credentials: { apiKey: 'testKey12345', apiSecret: 'testSecret12345' },
+      useTestnet: false,
+    });
+    assert.equal(strictReject.ok, false);
+    assert.match(strictReject.error, /Post Only/i);
+
+    // 2. With allowMarketFallbackOnGtxReject: true (autonomous agent), recovers via MARKET and fills cleanly
+    resetRlsRateLimitersForTest();
+    orderAttempts = 0;
+    const autoFill = await executeRealExchangeOrder({
+      exchange: 'BINANCE',
+      symbol: 'BONK-PERP',
+      binanceSymbol: '1000BONKUSDT',
+      side: 'LONG',
+      orderPurpose: 'ENTRY_MAKER',
+      sizeUsd: 28,
+      price: 0.025,
+      leverage: 5,
+      makerOnly: true,
+      allowMarketFallbackOnGtxReject: true,
+      marketType: 'PERP',
+      venueMode: 'FUTURES',
+      credentials: { apiKey: 'testKey12345', apiSecret: 'testSecret12345' },
+      useTestnet: false,
+    });
+    assert.equal(autoFill.ok, true);
+    assert.equal(orderAttempts, 2);
+    assert.equal(autoFill.orderState, 'FILLED');
+    assert.equal(autoFill.orderId, '778899001');
+    assert.equal(autoFill.executedQty, 1120);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

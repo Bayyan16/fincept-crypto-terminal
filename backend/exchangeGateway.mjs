@@ -795,7 +795,8 @@ export async function getRealCandles(
   chain = '',
   poolAddress = '',
   fullHistory = false,
-  refPriceParam = 0
+  refPriceParam = 0,
+  useTestnet = false
 ) {
   const validIntervals = new Set([
     '1m', '3m', '5m', '15m', '30m',
@@ -805,15 +806,17 @@ export async function getRealCandles(
   const safeInterval = validIntervals.has(interval) ? interval : '15m';
   const isMacroTf = safeInterval === '1d' || safeInterval === '3d' || safeInterval === '1w' || safeInterval === '1M';
   const wantFullHistory = Boolean(fullHistory || isMacroTf);
+  const isTestnet = Boolean(useTestnet);
 
-  // Authoritative live on-chain mark price from request or latest Hyperliquid L1 snapshot
-  const snapAssetPx = Number(cachedSnapshot?.hlAssets?.[hlCoin]?.price || 0);
+  // Authoritative live mark price from request or latest Binance/cached snapshot
+  const activeSnap = isTestnet ? (cachedBinanceTestnetSnapshot || cachedSnapshot) : (cachedBinanceMainnetSnapshot || cachedSnapshot);
+  const snapAssetPx = Number(activeSnap?.hlAssets?.[hlCoin]?.price || 0);
   const liveRefPrice =
     Number.isFinite(Number(refPriceParam)) && Number(refPriceParam) > 0
       ? Number(refPriceParam)
       : snapAssetPx;
 
-  const cacheKey = `${hlCoin}:${chain}:${poolAddress}:${safeInterval}:${wantFullHistory ? 'FULL' : limit}`;
+  const cacheKey = `${hlCoin}:${chain}:${poolAddress}:${safeInterval}:${wantFullHistory ? 'FULL' : limit}:${isTestnet ? 'T' : 'M'}`;
   const cachedEntry = cachedCandlesMap.get(cacheKey);
   const cacheTtlMs = wantFullHistory ? 25_000 : 3500;
   if (cachedEntry && Date.now() - cachedEntry.ts < cacheTtlMs) {
@@ -927,6 +930,79 @@ export async function getRealCandles(
     ? Date.UTC(2015, 0, 1)
     : endTime - stepMs * (effectiveLimit + 10);
 
+  const formatBinanceKlinesResponse = (rawKlines, source) => {
+    let runningCvd = 0;
+    const parsed = rawKlines.map((k) => {
+      const t = Number(k[0]);
+      const open = parseFloat(k[1]);
+      const high = parseFloat(k[2]);
+      const low = parseFloat(k[3]);
+      const close = parseFloat(k[4]);
+      const quoteVolUsd = Math.round(parseFloat(k[7] || '0'));
+      const takerBuyQuoteUsd = parseFloat(k[10] || '0');
+      const takerSellQuoteUsd = Math.max(0, quoteVolUsd - takerBuyQuoteUsd);
+      runningCvd += takerBuyQuoteUsd - takerSellQuoteUsd;
+      return {
+        time: t,
+        label: formatGatewayCandleLabel(t, safeInterval),
+        open,
+        high,
+        low,
+        close,
+        volume: quoteVolUsd,
+        cvd: Math.round(runningCvd),
+      };
+    });
+    const checked = reconcileAndValidateCandles(parsed, liveRefPrice, safeInterval, false);
+    if (!checked.ok || checked.candles.length < 4) return null;
+    return buildPayload(
+      checked.candles,
+      source,
+      wantFullHistory ? 'FULL_LISTING_HISTORY' : 'LIVE_WINDOW',
+      checked.priceDeviationPct,
+      checked.priceGuardStatus
+    );
+  };
+
+  // PRIMARY AUTHORITATIVE SOURCE: Binance USDT-M Futures & Spot Klines (1:1 synchronized with Binance execution + native taker-buy CVD)
+  const binFutBase = isTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+  const binSpotBase = isTestnet ? 'https://demo-api.binance.com' : 'https://api.binance.com';
+  const binLimit = wantFullHistory ? 1000 : Math.min(1000, effectiveLimit);
+  const binRes = await fetchJsonWithTimeout(
+    `${binFutBase}/fapi/v1/klines?symbol=${encodeURIComponent(
+      resolvedBinanceFutSymbol
+    )}&interval=${encodeURIComponent(safeInterval)}&limit=${binLimit}`,
+    {},
+    3000,
+    true
+  );
+
+  if (binRes.ok && Array.isArray(binRes.data) && binRes.data.length > 5) {
+    const out = formatBinanceKlinesResponse(
+      binRes.data,
+      isTestnet ? 'BINANCE_TESTNET_PERP' : 'BINANCE_PERP'
+    );
+    if (out) return out;
+  }
+
+  const binSpotRes = await fetchJsonWithTimeout(
+    `${binSpotBase}/api/v3/klines?symbol=${encodeURIComponent(
+      resolvedBinanceSpotSymbol
+    )}&interval=${encodeURIComponent(safeInterval)}&limit=${binLimit}`,
+    {},
+    3000,
+    true
+  );
+
+  if (binSpotRes.ok && Array.isArray(binSpotRes.data) && binSpotRes.data.length > 5) {
+    const out = formatBinanceKlinesResponse(
+      binSpotRes.data,
+      isTestnet ? 'BINANCE_TESTNET_SPOT' : 'BINANCE_SPOT'
+    );
+    if (out) return out;
+  }
+
+  // Fallback for non-Binance-listed pairs only
   const hlRes = await fetchJsonWithTimeout('https://api.hyperliquid.xyz/info', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -971,7 +1047,6 @@ export async function getRealCandles(
     });
 
     let sourceTag = 'HYPERLIQUID_L1';
-    // For macro timeframes (1d, 1w, 1M), seamlessly stitch complete pre-Hyperliquid listing history!
     if (isMacroTf && candles.length > 0) {
       const archiveBars = await fetchFullListingArchive(cexBase, safeInterval);
       if (archiveBars && archiveBars.length > 10) {
@@ -993,63 +1068,6 @@ export async function getRealCandles(
         checked.priceGuardStatus
       );
     }
-  }
-
-  const formatBinanceKlinesResponse = (rawKlines, source) => {
-    let runningCvd = 0;
-    const parsed = rawKlines.map((k) => {
-      const t = Number(k[0]);
-      const open = parseFloat(k[1]);
-      const high = parseFloat(k[2]);
-      const low = parseFloat(k[3]);
-      const close = parseFloat(k[4]);
-      const quoteVolUsd = Math.round(parseFloat(k[7] || '0'));
-      const takerBuyQuoteUsd = parseFloat(k[10] || '0');
-      const takerSellQuoteUsd = Math.max(0, quoteVolUsd - takerBuyQuoteUsd);
-      runningCvd += takerBuyQuoteUsd - takerSellQuoteUsd;
-      return {
-        time: t,
-        label: formatGatewayCandleLabel(t, safeInterval),
-        open,
-        high,
-        low,
-        close,
-        volume: quoteVolUsd,
-        cvd: Math.round(runningCvd),
-      };
-    });
-    const checked = reconcileAndValidateCandles(parsed, liveRefPrice, safeInterval, false);
-    if (!checked.ok || checked.candles.length < 4) return null;
-    return buildPayload(
-      checked.candles,
-      source,
-      wantFullHistory ? 'FULL_LISTING_HISTORY' : 'LIVE_WINDOW',
-      checked.priceDeviationPct,
-      checked.priceGuardStatus
-    );
-  };
-
-  const binLimit = wantFullHistory ? 1000 : Math.min(1000, effectiveLimit);
-  const binRes = await fetchJsonWithTimeout(
-    `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(
-      resolvedBinanceFutSymbol
-    )}&interval=${encodeURIComponent(safeInterval)}&limit=${binLimit}`
-  );
-
-  if (binRes.ok && Array.isArray(binRes.data) && binRes.data.length > 5) {
-    const out = formatBinanceKlinesResponse(binRes.data, 'BINANCE_PERP');
-    if (out) return out;
-  }
-
-  const binSpotRes = await fetchJsonWithTimeout(
-    `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(
-      resolvedBinanceSpotSymbol
-    )}&interval=${encodeURIComponent(safeInterval)}&limit=${binLimit}`
-  );
-
-  if (binSpotRes.ok && Array.isArray(binSpotRes.data) && binSpotRes.data.length > 5) {
-    const out = formatBinanceKlinesResponse(binSpotRes.data, 'BINANCE_SPOT');
-    if (out) return out;
   }
 
   // Full Archive fallback for 1d/1w/1M when HL & Binance are unavailable
@@ -1136,10 +1154,456 @@ export async function getRealCandles(
   return { ok: false, candles: [] };
 }
 
+let cachedBinanceMainnetSnapshot = null;
+let lastBinanceMainnetSnapMs = 0;
+let inFlightBinanceMainnetPromise = null;
+let cachedBinanceTestnetSnapshot = null;
+let lastBinanceTestnetSnapMs = 0;
+let inFlightBinanceTestnetPromise = null;
+let binanceTradeRotationIdx = 0;
+const cachedBinanceAggTradesBySymbol = {};
+const cachedBinanceOiBySymbol = {};
+
+const BINANCE_CORE_WHALE_SYMBOLS = [
+  'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'BNBUSDT', 'DOGEUSDT',
+  'SUIUSDT', 'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'ARBUSDT', 'AAVEUSDT',
+  '1000PEPEUSDT', 'WIFUSDT', 'OPUSDT', 'NEARUSDT', 'TONUSDT', 'TRXUSDT',
+  'LTCUSDT', 'UNIUSDT', 'ONDOUSDT', 'TAOUSDT', 'ENAUSDT', 'APTUSDT',
+];
+let dynamicBinanceWhaleSymbols = [...BINANCE_CORE_WHALE_SYMBOLS];
+
+/**
+ * 2A. End-to-End Binance-Native Real-Time & BSC On-Chain Market Snapshot
+ * Synchronizes prices, funding rates, open interest, whale aggTrades, BSC BEP20 on-chain blocks,
+ * and verified RSS macro/crypto news 100% with Binance USDT-M Futures & Spot.
+ */
+export async function getBinanceSynchronizedSnapshot(useTestnet = false) {
+  const isTestnet = Boolean(useTestnet);
+  const now = Date.now();
+  if (isTestnet) {
+    if (cachedBinanceTestnetSnapshot && now - lastBinanceTestnetSnapMs < 3500) {
+      return cachedBinanceTestnetSnapshot;
+    }
+    if (inFlightBinanceTestnetPromise) return inFlightBinanceTestnetPromise;
+    inFlightBinanceTestnetPromise = computeBinanceSynchronizedSnapshot(true).finally(() => {
+      inFlightBinanceTestnetPromise = null;
+    });
+    return inFlightBinanceTestnetPromise;
+  }
+  if (cachedBinanceMainnetSnapshot && now - lastBinanceMainnetSnapMs < 3500) {
+    return cachedBinanceMainnetSnapshot;
+  }
+  if (inFlightBinanceMainnetPromise) return inFlightBinanceMainnetPromise;
+  inFlightBinanceMainnetPromise = computeBinanceSynchronizedSnapshot(false).finally(() => {
+    inFlightBinanceMainnetPromise = null;
+  });
+  return inFlightBinanceMainnetPromise;
+}
+
+async function computeBinanceSynchronizedSnapshot(useTestnet = false) {
+  const now = Date.now();
+  const isTestnet = Boolean(useTestnet);
+  const binFutBase = isTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+  const binSpotBase = isTestnet ? 'https://demo-api.binance.com' : 'https://api.binance.com';
+
+  const rotatedSymbols = [];
+  const activeWhaleUniverse =
+    dynamicBinanceWhaleSymbols.length > 0 ? dynamicBinanceWhaleSymbols : BINANCE_CORE_WHALE_SYMBOLS;
+  for (let i = 0; i < 4; i++) {
+    rotatedSymbols.push(
+      activeWhaleUniverse[(binanceTradeRotationIdx + i) % activeWhaleUniverse.length]
+    );
+  }
+  binanceTradeRotationIdx = (binanceTradeRotationIdx + 4) % activeWhaleUniverse.length;
+
+  const [
+    fut24hRes,
+    premIdxRes,
+    spot24hRes,
+    aggTradesResults,
+    oiResults,
+    bscBlockRes,
+  ] = await Promise.all([
+    fetchJsonWithTimeout(`${binFutBase}/fapi/v1/ticker/24hr`, {}, 3200, true),
+    fetchJsonWithTimeout(`${binFutBase}/fapi/v1/premiumIndex`, {}, 3000, true),
+    fetchJsonWithTimeout(`${binSpotBase}/api/v3/ticker/24hr`, {}, 3200, true),
+    Promise.all(
+      rotatedSymbols.map((sym) =>
+        fetchJsonWithTimeout(`${binFutBase}/fapi/v1/aggTrades?symbol=${sym}&limit=35`, {}, 2500, true).then(
+          (res) => ({ sym, res })
+        )
+      )
+    ),
+    Promise.all(
+      rotatedSymbols.map((sym) =>
+        fetchJsonWithTimeout(`${binFutBase}/fapi/v1/openInterest?symbol=${sym}`, {}, 2200, true).then(
+          (res) => ({ sym, res })
+        )
+      )
+    ),
+    fetchEvmLatestBlock([
+      'https://bsc-rpc.publicnode.com',
+      'https://bsc-dataseed1.defibit.io',
+      'https://bsc-dataseed.binance.org',
+    ]),
+  ]);
+
+  // 1. Index Binance Premium Index (Authoritative Mark Price + Real-Time Funding Rate)
+  const premMap = {};
+  if (premIdxRes.ok && Array.isArray(premIdxRes.data)) {
+    for (const p of premIdxRes.data) {
+      if (p?.symbol && p.symbol.endsWith('USDT')) {
+        premMap[p.symbol] = {
+          markPrice: parseFloat(p.markPrice || '0'),
+          indexPrice: parseFloat(p.indexPrice || '0'),
+          fundingRate: Number((parseFloat(p.lastFundingRate || '0') * 100).toFixed(4)),
+          nextFundingTime: Number(p.nextFundingTime || 0),
+        };
+      }
+    }
+  }
+
+  // 2. Cache real Binance Futures Open Interest (in base coins)
+  for (const item of oiResults) {
+    if (item?.res?.ok && item.res.data?.openInterest) {
+      const oiCoins = parseFloat(item.res.data.openInterest);
+      if (Number.isFinite(oiCoins) && oiCoins > 0) {
+        cachedBinanceOiBySymbol[item.sym] = oiCoins;
+      }
+    }
+  }
+
+  // 3. Index Binance Spot 24h fallback stats
+  const spotMap = {};
+  if (spot24hRes.ok && Array.isArray(spot24hRes.data)) {
+    for (const s of spot24hRes.data) {
+      if (s?.symbol && s.symbol.endsWith('USDT')) {
+        const px = parseFloat(s.lastPrice || '0');
+        if (px > 0) {
+          spotMap[s.symbol] = {
+            price: px,
+            change24h: Number(parseFloat(s.priceChangePercent || '0').toFixed(2)),
+            high24h: parseFloat(s.highPrice || '0'),
+            low24h: parseFloat(s.lowPrice || '0'),
+            volume24hUsd: Math.round(parseFloat(s.quoteVolume || '0')),
+          };
+        }
+      }
+    }
+  }
+
+  // 4. Build authoritative Binance USDT-M Futures asset map (preserving k-prefix compatibility for 1000PEPE/1000SHIB/1000BONK)
+  const hlAssets = {};
+  if (fut24hRes.ok && Array.isArray(fut24hRes.data)) {
+    for (const item of fut24hRes.data) {
+      if (!item?.symbol || !item.symbol.endsWith('USDT')) continue;
+      const rawSym = String(item.symbol);
+      const lastPx = parseFloat(item.lastPrice || '0');
+      const prem = premMap[rawSym];
+      const markPx = prem?.markPrice > 0 ? prem.markPrice : lastPx;
+      if (!(markPx > 0)) continue;
+
+      const vol24hUsd = Math.round(parseFloat(item.quoteVolume || '0'));
+      const change24h = Number(parseFloat(item.priceChangePercent || '0').toFixed(2));
+      const high24h = parseFloat(item.highPrice || '0') || markPx;
+      const low24h = parseFloat(item.lowPrice || '0') || markPx;
+      const oiCoins = cachedBinanceOiBySymbol[rawSym] || 0;
+      const openInterestUsd =
+        oiCoins > 0 ? Math.round(oiCoins * markPx) : Math.round(vol24hUsd * 0.22);
+
+      // Map 1000PEPEUSDT -> kPEPE as well as base coin
+      const is1000 = rawSym.startsWith('1000');
+      const baseName = is1000 ? `k${rawSym.slice(4, -4)}` : rawSym.slice(0, -4);
+      if (!baseName) continue;
+
+      const assetEntry = {
+        coin: baseName,
+        binanceSymbol: rawSym,
+        price: markPx,
+        lastPrice: lastPx || markPx,
+        indexPrice: prem?.indexPrice || markPx,
+        change24h,
+        high24h,
+        low24h,
+        volume24hUsd: vol24hUsd,
+        openInterestUsd,
+        fundingRate: prem?.fundingRate ?? 0.008,
+        maxLeverage: baseName === 'BTC' || baseName === 'ETH' ? 20 : 10,
+        venueSource: isTestnet ? 'BINANCE_TESTNET_FUTURES' : 'BINANCE_FUTURES',
+      };
+      hlAssets[baseName] = assetEntry;
+      if (is1000) {
+        const plainBase = rawSym.slice(4, -4);
+        if (!hlAssets[plainBase]) {
+          hlAssets[plainBase] = { ...assetEntry, coin: plainBase };
+        }
+      }
+    }
+  }
+
+  // Add Binance Spot-only coins if absent from Futures
+  const trackedSpotExtras = ['BTC', 'ETH', 'XRP', 'BNB', 'SOL', 'DOGE', 'ADA', 'TRX', 'AVAX', 'LINK', 'SUI', 'JUP', 'RAY', 'PEPE', 'ARB', 'AAVE', 'ONDO', 'TAO'];
+  for (const coin of trackedSpotExtras) {
+    if (hlAssets[coin]?.price > 0) continue;
+    const sp = spotMap[`${coin}USDT`];
+    if (sp && sp.price > 0) {
+      hlAssets[coin] = {
+        coin,
+        binanceSymbol: `${coin}USDT`,
+        price: sp.price,
+        lastPrice: sp.price,
+        change24h: sp.change24h,
+        high24h: sp.high24h || sp.price,
+        low24h: sp.low24h || sp.price,
+        volume24hUsd: sp.volume24hUsd,
+        openInterestUsd: Math.round(sp.volume24hUsd * 0.15),
+        fundingRate: 0,
+        maxLeverage: 1,
+        venueSource: isTestnet ? 'BINANCE_TESTNET_SPOT' : 'BINANCE_SPOT',
+      };
+    }
+  }
+
+  // Dynamically refresh the top-24 highest-volume live Binance Futures symbols for continuous whale aggTrades rotation
+  const topLiveVolSyms = Object.values(hlAssets)
+    .filter((a) => a && a.binanceSymbol && a.binanceSymbol.endsWith('USDT') && a.volume24hUsd > 0)
+    .sort((a, b) => (b.volume24hUsd || 0) - (a.volume24hUsd || 0))
+    .slice(0, 24)
+    .map((a) => a.binanceSymbol);
+  if (topLiveVolSyms.length >= 8) {
+    dynamicBinanceWhaleSymbols = topLiveVolSyms;
+  }
+
+  // 5. Real-time Binance Futures Whale Orderflow Tape (from live /fapi/v1/aggTrades)
+  for (const entry of aggTradesResults) {
+    if (entry?.res?.ok && Array.isArray(entry.res.data) && entry.res.data.length > 0) {
+      cachedBinanceAggTradesBySymbol[entry.sym] = entry.res.data;
+    }
+  }
+
+  const formatHMS = (ms) => {
+    const dt = new Date(ms);
+    return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}:${String(dt.getSeconds()).padStart(2, '0')}`;
+  };
+
+  const realOnChainTrades = [];
+  let binBuyVolUsd = 0;
+  let binSellVolUsd = 0;
+
+  for (const sym of Object.keys(cachedBinanceAggTradesBySymbol)) {
+    const trades = cachedBinanceAggTradesBySymbol[sym] || [];
+    const baseCoin = sym.replace(/^1000/, '').replace(/USDT$/, '');
+    const scored = trades
+      .map((tr) => {
+        const px = parseFloat(tr.p || '0');
+        const qty = parseFloat(tr.q || '0');
+        const usd = Math.round(px * qty);
+        // Binance aggTrades: m === true means buyer is maker => aggressive TAKER SELL (BEARISH); m === false => TAKER BUY (BULLISH)
+        const isBuy = tr.m === false;
+        return { tr, px, qty, usd, isBuy };
+      })
+      .filter((x) => x.px > 0 && x.qty > 0 && x.usd >= 1000)
+      .sort((a, b) => b.usd - a.usd)
+      .slice(0, 6);
+
+    for (const item of scored) {
+      if (item.isBuy) binBuyVolUsd += item.usd;
+      else binSellVolUsd += item.usd;
+      const tMs = Number(item.tr.T) || now;
+      const aggId = String(item.tr.a || tMs);
+      realOnChainTrades.push({
+        id: `bin-agg-${sym}-${aggId}`,
+        timestamp: formatHMS(tMs),
+        blockTimestamp: new Date(tMs).toISOString(),
+        walletLabel: item.isBuy
+          ? `Binance Taker Buy #${aggId.slice(-6)}`
+          : `Binance Taker Sell #${aggId.slice(-6)}`,
+        walletAddress: `BINANCE:${sym}`,
+        counterpartyAddress: 'BINANCE_MATCHING_ENGINE',
+        sourceNode: item.isBuy ? 'WHALE CORE' : 'BINANCE',
+        targetNode: item.isBuy ? 'BINANCE' : 'WHALE CORE',
+        exchange: 'BINANCE',
+        chainName: isTestnet ? 'Binance Testnet Futures' : 'Binance USDT-M Futures',
+        blockNumber: Number(item.tr.a) || 0,
+        methodName: item.isBuy ? 'Taker Market Buy' : 'Taker Market Sell',
+        tokenSymbol: baseCoin,
+        symbol: `${baseCoin}-PERP`,
+        action: item.isBuy ? 'OPEN LONG PERP' : 'OPEN SHORT PERP',
+        sizeUsd: item.usd,
+        sizeCoins: Number(item.qty.toFixed(6)),
+        price: item.px,
+        direction: item.isBuy ? 'BULLISH' : 'BEARISH',
+        confidence: item.usd >= 100_000 ? 97 : item.usd >= 25_000 ? 93 : 88,
+        txHash: `AGG-${aggId.slice(-10)}`,
+        fullTxHash: `binance:${sym}:${aggId}`,
+        explorerTxUrl: `https://www.binance.com/en/futures/${sym}`,
+        explorerWalletUrl: `https://www.binance.com/en/futures/${sym}`,
+        gasFeeUsd: 0,
+        gasPriceGwei: 0,
+        isLiveVerified: true,
+        isDirectionalWhaleTrade: true,
+      });
+    }
+  }
+
+  // 6. Real BNB Smart Chain (BEP20) On-Chain Block Telemetry
+  const liveBscBlock = bscBlockRes?.number ? parseInt(bscBlockRes.number, 16) : 0;
+  const bnbPxLive = hlAssets.BNB?.price || 610;
+  if (bscBlockRes && Array.isArray(bscBlockRes.transactions)) {
+    const bscTsMs = bscBlockRes.timestamp ? parseInt(bscBlockRes.timestamp, 16) * 1000 : now;
+    const bscScored = [];
+    for (const tx of bscBlockRes.transactions) {
+      if (!tx?.hash || !tx?.from) continue;
+      const wei = safeHexToBigInt(tx.value, 0n);
+      const bnbAmt = Number(wei / 10n ** 12n) / 1e6;
+      const usdVal = Math.round(bnbAmt * bnbPxLive);
+      if (usdVal >= 2_500) {
+        bscScored.push({ tx, bnbAmt, usdVal });
+      }
+    }
+    bscScored.sort((a, b) => b.usdVal - a.usdVal);
+    for (const item of bscScored.slice(0, 5)) {
+      realOnChainTrades.push({
+        id: `bsc-live-${item.tx.hash.slice(0, 12)}`,
+        timestamp: formatHMS(bscTsMs),
+        blockTimestamp: new Date(bscTsMs).toISOString(),
+        walletLabel: `BNB Chain Whale (${item.tx.from.slice(0, 6)}...${item.tx.from.slice(-4)})`,
+        walletAddress: item.tx.from,
+        counterpartyAddress: item.tx.to || '0x0000000000000000000000000000000000000000',
+        sourceNode: 'BINANCE',
+        targetNode: 'WHALE CORE',
+        exchange: 'BINANCE',
+        chainName: 'BNB Smart Chain (BEP20)',
+        blockNumber: liveBscBlock,
+        methodName: 'BEP20 Native Transfer',
+        tokenSymbol: 'BNB',
+        symbol: 'BNB-PERP',
+        action: 'SPOT ACCUMULATION',
+        sizeUsd: item.usdVal,
+        sizeCoins: Number(item.bnbAmt.toFixed(4)),
+        price: bnbPxLive,
+        direction: 'NEUTRAL',
+        confidence: item.usdVal >= 25_000 ? 94 : 88,
+        txHash: `${item.tx.hash.slice(0, 10)}...${item.tx.hash.slice(-6)}`,
+        fullTxHash: item.tx.hash,
+        explorerTxUrl: `https://bscscan.com/tx/${item.tx.hash}`,
+        explorerWalletUrl: `https://bscscan.com/address/${item.tx.from}`,
+        gasFeeUsd: 0.01,
+        gasPriceGwei: 1,
+        isLiveVerified: true,
+        isDirectionalWhaleTrade: false,
+      });
+    }
+  }
+
+  realOnChainTrades.sort((a, b) => b.sizeUsd - a.sizeUsd);
+
+  const nowStr = formatHMS(now);
+  const liveBbgRssItems = await fetchLiveBloombergRssItems(hlAssets, nowStr);
+  const totalBinVolUsd = Object.values(hlAssets).reduce((s, a) => s + (a.volume24hUsd || 0), 0);
+  const totalBinCount = Object.keys(hlAssets).length;
+
+  const verifiedMacroNews = [
+    ...liveBbgRssItems,
+    {
+      id: `bin-live-telemetry-${now}`,
+      timestamp: nowStr,
+      source: isTestnet ? 'BINANCE TESTNET ENGINE TELEMETRY' : 'BINANCE FUTURES & SPOT TELEMETRY',
+      category: 'ONCHAIN_WHALE',
+      headline: `Binance Live Sync: ${totalBinCount} Active USDT-M & Spot Markets • 24H Vol $${(totalBinVolUsd / 1e9).toFixed(2)}B • BSC Block #${liveBscBlock || 'SYNC'}`,
+      summary: `Seluruh harga mark, funding rate, orderbook L2, candle OHLCV, dan taker flow tersinkronisasi 1:1 langsung dari Binance (${isTestnet ? 'Testnet' : 'Mainnet'}).`,
+      affectedAssets: ['BTC', 'ETH', 'SOL', 'BNB'],
+      sentiment: 'NEUTRAL',
+      credibilityScore: 99,
+      impactScore: 82,
+      verificationProof: isTestnet
+        ? 'Verified: testnet.binancefuture.com + demo-api.binance.com'
+        : 'Verified: fapi.binance.com + api.binance.com + BNB Smart Chain RPC',
+    },
+  ];
+
+  const realAgentSignals = [];
+  if (realOnChainTrades.length > 0) {
+    const t0 = realOnChainTrades[0];
+    realAgentSignals.push({
+      id: `bin-sig-tape-${now}`,
+      timestamp: nowStr,
+      symbol: t0.symbol,
+      category: 'SKILL_ORDERFLOW',
+      headline: `Binance Live Tape: ${t0.action} ${t0.symbol} ($${t0.sizeUsd.toLocaleString()}) @ $${t0.price}`,
+      detail: `Taker Flow Binance USDT-M: Buy $${(binBuyVolUsd / 1000).toFixed(1)}K vs Sell $${(binSellVolUsd / 1000).toFixed(1)}K | BSC Block #${liveBscBlock}.`,
+      score: 92,
+      tone: t0.direction === 'BEARISH' ? 'BEARISH' : 'BULLISH',
+    });
+  }
+
+  const snapPayload = {
+    timestamp: new Date().toISOString(),
+    dataSource: isTestnet ? 'BINANCE_TESTNET_END_TO_END' : 'BINANCE_MAINNET_END_TO_END',
+    binanceSynced: true,
+    useTestnet: isTestnet,
+    hlConnected: totalBinCount > 0,
+    binanceConnected: totalBinCount > 0,
+    dexScreenerConnected: false,
+    raydiumConnected: false,
+    jupiterConnected: false,
+    liveBlocks: {
+      bscMainnet: liveBscBlock,
+    },
+    binanceTapeSummary: {
+      buyVolUsd: binBuyVolUsd,
+      sellVolUsd: binSellVolUsd,
+      netFlowUsd: binBuyVolUsd - binSellVolUsd,
+      activePairsCount: totalBinCount,
+      btcFundingRatePct: hlAssets.BTC?.fundingRate ?? 0,
+    },
+    hlAssets,
+    realWhalePositions: [],
+    realDexPools: [],
+    realRaydiumPools: [],
+    jupiterRoutes: {},
+    realOnChainTrades: realOnChainTrades.slice(0, 80),
+    realChordLinks: [
+      {
+        id: 'flow-bin-taker',
+        source: 'WHALE CORE',
+        target: 'BINANCE',
+        volumeUsd: Math.max(1000, binBuyVolUsd + binSellVolUsd),
+        direction: binBuyVolUsd >= binSellVolUsd ? 'INFLOW_BULLISH' : 'OUTFLOW_BEARISH',
+        asset: `BINANCE TAKER FLOW (${binBuyVolUsd >= binSellVolUsd ? 'NET BUY' : 'NET SELL'})`,
+        activePulse: true,
+      },
+      {
+        id: 'flow-bsc-bin',
+        source: 'TRUST EVM',
+        target: 'BINANCE',
+        volumeUsd: Math.round((hlAssets.BNB?.volume24hUsd || 0) / 24),
+        direction: 'INFLOW_BULLISH',
+        asset: `BNB CHAIN BEP20 BLK #${liveBscBlock}`,
+        activePulse: true,
+      },
+    ],
+    realAgentSignals,
+    verifiedMacroNews,
+  };
+
+  if (isTestnet) {
+    cachedBinanceTestnetSnapshot = snapPayload;
+    lastBinanceTestnetSnapMs = now;
+  } else {
+    cachedBinanceMainnetSnapshot = snapPayload;
+    lastBinanceMainnetSnapMs = now;
+  }
+  return snapPayload;
+}
+
 /**
  * 2. Fetch Comprehensive Real-Time Market, On-Chain DEX (Hyperliquid, DexScreener, Raydium, Jupiter) & Whale Snapshot
  */
-export async function getRealMarketSnapshot(activeCoin = 'BTC') {
+export async function getRealMarketSnapshot(activeCoin = 'BTC', options = {}) {
+  if (options?.venue === 'binance') {
+    return getBinanceSynchronizedSnapshot(Boolean(options?.useTestnet));
+  }
   const now = Date.now();
   if (cachedSnapshot && now - lastSnapshotTime < 5500) {
     return cachedSnapshot;
@@ -2156,8 +2620,9 @@ async function computeRealMarketSnapshot(activeCoin = 'BTC') {
  * 3. Fetch Real Aggregated Multi-Exchange + Multi-DEX L2 Orderbook
  * Combines: Hyperliquid L1 + Binance Perp + Bybit V5 + OKX V5 + Raydium V3 CLMM + Jupiter V1 Live Quotes!
  */
-export async function getRealAggregatedOrderbook(hlCoin = 'BTC', binanceSymbol = 'BTCUSDT', useTestnet = false) {
+export async function getRealAggregatedOrderbook(hlCoin = 'BTC', binanceSymbol = 'BTCUSDT', useTestnet = false, options = {}) {
   const isTestnet = Boolean(useTestnet);
+  const binanceOnly = Boolean(options?.binanceOnly);
   const wrappedAliasMap = { WETH: 'ETH', WBTC: 'BTC', WSOL: 'SOL', WBNB: 'BNB', WHYPE: 'HYPE' };
   const resolvedHlCoin = wrappedAliasMap[String(hlCoin || '').toUpperCase()] || hlCoin;
   const isKBookCoin = /^k(?=[A-Z]{2,})/.test(resolvedHlCoin);
@@ -2168,18 +2633,129 @@ export async function getRealAggregatedOrderbook(hlCoin = 'BTC', binanceSymbol =
       ? binanceSymbol
       : `${cleanBookBase}USDT`;
 
-  const cacheKey = `${resolvedHlCoin}:${isTestnet ? 'T' : 'M'}`;
+  const cacheKey = `${resolvedHlCoin}:${isTestnet ? 'T' : 'M'}${binanceOnly ? ':BIN' : ''}`;
   const cachedBookEntry = cachedBookMap.get(cacheKey);
-  if (cachedBookEntry && Date.now() - cachedBookEntry.ts < 2500) {
+  if (cachedBookEntry && Date.now() - cachedBookEntry.ts < 2000) {
     return cachedBookEntry.data;
+  }
+
+  const binFuturesBase = isTestnet
+    ? 'https://testnet.binancefuture.com'
+    : 'https://fapi.binance.com';
+  const binSpotBase = isTestnet
+    ? 'https://demo-api.binance.com'
+    : 'https://api.binance.com';
+
+  // End-to-End 100% Binance-Native L2 Orderbook (zero cross-exchange drift)
+  if (binanceOnly) {
+    let rawBids = [];
+    let rawAsks = [];
+    let venueMode = 'FUTURES';
+    const futRes = await fetchJsonWithTimeout(
+      `${binFuturesBase}/fapi/v1/depth?symbol=${encodeURIComponent(resolvedBinSymbol)}&limit=50`,
+      {},
+      2600,
+      true
+    );
+    if (futRes.ok && Array.isArray(futRes.data?.bids) && Array.isArray(futRes.data?.asks) && futRes.data.bids.length > 0) {
+      rawBids = futRes.data.bids;
+      rawAsks = futRes.data.asks;
+    } else {
+      venueMode = 'SPOT';
+      const spotSym = `${cleanBookBase}USDT`;
+      const spotRes = await fetchJsonWithTimeout(
+        `${binSpotBase}/api/v3/depth?symbol=${encodeURIComponent(spotSym)}&limit=50`,
+        {},
+        2600,
+        true
+      );
+      if (spotRes.ok && Array.isArray(spotRes.data?.bids) && Array.isArray(spotRes.data?.asks)) {
+        rawBids = spotRes.data.bids;
+        rawAsks = spotRes.data.asks;
+      }
+    }
+
+    const parsedBids = rawBids
+      .slice(0, 20)
+      .map((lvl) => {
+        const price = parseFloat(lvl[0]);
+        const size = parseFloat(lvl[1]);
+        return { price, size, totalUsd: Math.round(price * size), exchange: 'BINANCE' };
+      })
+      .filter((x) => x.price > 0 && x.size > 0)
+      .sort((a, b) => b.price - a.price);
+
+    const parsedAsks = rawAsks
+      .slice(0, 20)
+      .map((lvl) => {
+        const price = parseFloat(lvl[0]);
+        const size = parseFloat(lvl[1]);
+        return { price, size, totalUsd: Math.round(price * size), exchange: 'BINANCE' };
+      })
+      .filter((x) => x.price > 0 && x.size > 0)
+      .sort((a, b) => a.price - b.price);
+
+    if (parsedBids.length === 0 || parsedAsks.length === 0 || !(parsedAsks[0].price > parsedBids[0].price)) {
+      return cachedBookEntry?.data || { ok: false };
+    }
+
+    const bestBid = parsedBids[0].price;
+    const bestAsk = parsedAsks[0].price;
+    const mid = (bestBid + bestAsk) / 2;
+    const spreadUsd = Number((bestAsk - bestBid).toPrecision(6));
+    const spreadBps = Number((((bestAsk - bestBid) / Math.max(1e-12, mid)) * 10000).toFixed(2));
+    let wBid = 0;
+    let wAsk = 0;
+    const len = Math.min(12, parsedBids.length, parsedAsks.length);
+    for (let k = 0; k < len; k++) {
+      const w = Math.exp(-0.3 * k);
+      wBid += w * parsedBids[k].totalUsd;
+      wAsk += w * parsedAsks[k].totalUsd;
+    }
+    const obiPercent = Math.round(((wBid - wAsk) / Math.max(1, wBid + wAsk)) * 100);
+    const avgBidUsd = parsedBids.reduce((s, x) => s + x.totalUsd, 0) / parsedBids.length;
+    const avgAskUsd = parsedAsks.reduce((s, x) => s + x.totalUsd, 0) / parsedAsks.length;
+
+    let cumBid = 0;
+    const bids = parsedBids.map((b) => {
+      cumBid += b.totalUsd;
+      return { ...b, cumulativeUsd: cumBid, isWhaleWall: b.totalUsd > avgBidUsd * 1.9 };
+    });
+    let cumAsk = 0;
+    const asks = parsedAsks.map((a) => {
+      cumAsk += a.totalUsd;
+      return { ...a, cumulativeUsd: cumAsk, isWhaleWall: a.totalUsd > avgAskUsd * 1.9 };
+    });
+
+    const bookPayload = {
+      ok: true,
+      useTestnet: isTestnet,
+      binanceSynced: true,
+      venueMode,
+      primaryVenue: 'BINANCE',
+      venueBooks: {
+        BINANCE: { bestBid, bestAsk, spreadBps, obiPercent },
+      },
+      bids,
+      asks,
+      spreadUsd,
+      spreadBps,
+      obiPercent,
+      depthHalfPctUsd: cumBid + cumAsk,
+      absorptionDetected:
+        obiPercent >= 22
+          ? 'BULLISH_ABSORPTION'
+          : obiPercent <= -22
+            ? 'BEARISH_ABSORPTION'
+            : 'NONE',
+    };
+    cachedBookMap.set(cacheKey, { ts: Date.now(), data: bookPayload });
+    return bookPayload;
   }
 
   const hlInfoUrl = isTestnet
     ? 'https://api.hyperliquid-testnet.xyz/info'
     : 'https://api.hyperliquid.xyz/info';
-  const binFuturesBase = isTestnet
-    ? 'https://testnet.binancefuture.com'
-    : 'https://fapi.binance.com';
   const bybitBase = isTestnet
     ? 'https://api-testnet.bybit.com'
     : 'https://api.bybit.com';
@@ -3698,7 +4274,7 @@ export async function executeRealExchangeOrder(payload) {
       .update(queryStr)
       .digest('hex');
 
-    const res = await fetchJsonWithTimeout(
+    let res = await fetchJsonWithTimeout(
       `${baseUrl}/fapi/v1/order?${queryStr}&signature=${signature}`,
       {
         method: 'POST',
@@ -3707,6 +4283,36 @@ export async function executeRealExchangeOrder(payload) {
       5000,
       true
     );
+
+    // Autonomous Smart Execution Recovery:
+    // If Post-Only GTX is rejected with -5022 on a fast breakout AND caller explicitly enabled market fallback,
+    // immediately retry once as a MARKET order (strictly within the already-verified RLS lot size & Layer 4 Oracle Guard).
+    if (
+      res.data?.code === -5022 &&
+      orderPurpose === 'ENTRY_MAKER' &&
+      payload.makerOnly !== false &&
+      payload.allowMarketFallbackOnGtxReject === true
+    ) {
+      const mktParams = new URLSearchParams();
+      mktParams.set('symbol', resolvedBinSymbol);
+      mktParams.set('side', isBuy ? 'BUY' : 'SELL');
+      mktParams.set('quantity', String(binOrderQty));
+      mktParams.set('type', 'MARKET');
+      mktParams.set('recvWindow', '10000');
+      const retryTs = await getSyncedBinanceTimestamp(baseUrl, true);
+      mktParams.set('timestamp', String(retryTs));
+      const mktQs = mktParams.toString();
+      const mktSig = crypto.createHmac('sha256', apiSecret.trim()).update(mktQs).digest('hex');
+      res = await fetchJsonWithTimeout(
+        `${baseUrl}/fapi/v1/order?${mktQs}&signature=${mktSig}`,
+        {
+          method: 'POST',
+          headers: { 'X-MBX-APIKEY': apiKey.trim() },
+        },
+        5000,
+        true
+      );
+    }
 
     // STRICT Spot-only API Key fallback: ONLY on Futures error -2015 AND ONLY for Spot-safe BUY (LONG entry).
     // NEVER fall back on margin/precision/Post-Only errors (-2019, -5022, -1111) and NEVER convert Futures SHORT into Spot SELL!
@@ -5695,7 +6301,9 @@ export async function handleGatewayApiRoute(pathname, searchParams, method, read
   }
 
   if (pathname === '/api/live/snapshot' && method === 'GET') {
-    const snap = await getRealMarketSnapshot();
+    const venue = (searchParams.get('venue') || '').toLowerCase();
+    const useTestnet = searchParams.get('testnet') === '1' || searchParams.get('testnet') === 'true';
+    const snap = await getRealMarketSnapshot('BTC', { venue, useTestnet });
     return { status: 200, payload: snap };
   }
 
@@ -5708,6 +6316,7 @@ export async function handleGatewayApiRoute(pathname, searchParams, method, read
     const poolAddress = searchParams.get('poolAddress') || '';
     const fullHistory = searchParams.get('fullHistory') === '1' || searchParams.get('fullHistory') === 'true';
     const refPrice = Number(searchParams.get('refPrice') || '0');
+    const useTestnet = searchParams.get('testnet') === '1' || searchParams.get('testnet') === 'true';
     const candleRes = await getRealCandles(
       hlCoin,
       binanceSymbol,
@@ -5716,33 +6325,55 @@ export async function handleGatewayApiRoute(pathname, searchParams, method, read
       chain,
       poolAddress,
       fullHistory,
-      refPrice
+      refPrice,
+      useTestnet
     );
     return { status: 200, payload: candleRes };
   }
 
   if (pathname === '/api/live/batch-candles' && method === 'GET') {
-    const coinsParam = searchParams.get('coins') || 'BTC,ETH,SOL,HYPE,XRP,DOGE,SUI,TAO,PEPE,ONDO,AAVE,ARB';
+    const symbolsParam = searchParams.get('symbols') || '';
+    const coinsParam = searchParams.get('coins') || 'BTC,ETH,SOL,XRP,BNB,DOGE,SUI,ADA,AVAX,LINK,PEPE,ONDO,AAVE,ARB';
     const interval = searchParams.get('interval') || '15m';
     const limit = Math.min(90, Number(searchParams.get('limit') || '64'));
-    const coinList = coinsParam
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 16);
+    const useTestnet = searchParams.get('testnet') === '1' || searchParams.get('testnet') === 'true';
+
+    // Support exact Binance symbols (`symbols=SOLUSDT,1000PEPEUSDT,WIFUSDT,...`) so ALL 780+ Binance pairs can be scanned!
+    const targets = symbolsParam
+      ? symbolsParam
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter((s) => s.endsWith('USDT'))
+          .slice(0, 20)
+          .map((binSym) => {
+            const is1000 = binSym.startsWith('1000');
+            const coin = is1000 ? `k${binSym.slice(4, -4)}` : binSym.slice(0, -4);
+            return { coin, binSym };
+          })
+      : coinsParam
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 20)
+          .map((coin) => {
+            const cleanBase = coin.replace(/^k(?=[A-Z]{2,})/, '').toUpperCase();
+            const binSym = /^k(?=[A-Z]{2,})/.test(coin) ? `1000${cleanBase}USDT` : `${cleanBase}USDT`;
+            return { coin, binSym };
+          });
 
     const entries = await Promise.all(
-      coinList.map(async (coin) => {
-        const cleanBase = coin.replace(/^k(?=[A-Z]{2,})/, '').toUpperCase();
-        const res = await getRealCandles(coin, `${cleanBase}USDT`, interval, limit);
-        return [coin, res?.ok && Array.isArray(res.candles) ? res.candles : []];
+      targets.map(async ({ coin, binSym }) => {
+        const res = await getRealCandles(coin, binSym, interval, limit, '', '', false, 0, useTestnet);
+        return { coin, binSym, candles: res?.ok && Array.isArray(res.candles) ? res.candles : [] };
       })
     );
 
     const candlesByCoin = {};
-    for (const [coin, candles] of entries) {
+    const candlesBySymbol = {};
+    for (const { coin, binSym, candles } of entries) {
       if (candles.length > 0) {
         candlesByCoin[coin] = candles;
+        candlesBySymbol[binSym] = candles;
       }
     }
     return {
@@ -5750,7 +6381,9 @@ export async function handleGatewayApiRoute(pathname, searchParams, method, read
       payload: {
         ok: true,
         interval,
+        useTestnet,
         candlesByCoin,
+        candlesBySymbol,
       },
     };
   }
@@ -5766,7 +6399,8 @@ export async function handleGatewayApiRoute(pathname, searchParams, method, read
     const hlCoin = searchParams.get('hlCoin') || 'BTC';
     const binanceSymbol = searchParams.get('binanceSymbol') || 'BTCUSDT';
     const useTestnet = searchParams.get('testnet') === '1' || searchParams.get('testnet') === 'true';
-    const book = await getRealAggregatedOrderbook(hlCoin, binanceSymbol, useTestnet);
+    const binanceOnly = (searchParams.get('venue') || '').toLowerCase() === 'binance';
+    const book = await getRealAggregatedOrderbook(hlCoin, binanceSymbol, useTestnet, { binanceOnly });
     return { status: 200, payload: book };
   }
 

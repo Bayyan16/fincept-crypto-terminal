@@ -262,18 +262,14 @@ test.describe('Issues #46-#51 End-to-End Real-Money Integrity & Automation Contr
       expect(ex.capabilities.unattendedAutonomous).toBe(true);
     }
 
-    // Open Wallets & API modal and verify priority strip, server ping buttons on Web3 & CEX, and unified equity
+    // Open dedicated single-wallet Binance API modal and verify RLS security shield & Binance Spot/Futures controls
     await page.goto('/pro/', { waitUntil: 'domcontentloaded' });
-    await page.locator('button:has-text("WALLETS")').first().click();
+    await page.getByTestId('wallet-modal-trigger').click();
     await expect(page.getByTestId('wallet-modal-panel')).toBeVisible();
-    await expect(page.getByTestId('exchange-parity-strip')).toBeVisible();
-    await expect(page.getByTestId('exchange-health-HYPERLIQUID')).toBeVisible();
-    await expect(page.getByTestId('exchange-health-BINANCE')).toBeVisible();
-    await expect(page.getByTestId('exchange-health-BYBIT')).toBeVisible();
-    await expect(page.getByTestId('exchange-health-OKX')).toBeVisible();
-    // Hyperliquid is expanded by default and now has the same server-ping button as CEX cards
-    await expect(page.getByTestId('wallet-ping-hyperliquid_agent')).toBeVisible();
-    await expect(page.getByTestId('wallet-modal-unified-equity')).toBeVisible();
+    await expect(page.getByTestId('wallet-rls-enforced-badge')).toBeVisible();
+    await expect(page.getByText(/Binance Spot & Futures API Vault/i)).toBeVisible();
+    await expect(page.getByRole('button', { name: /Tes Koneksi Binance/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Verifikasi & Sinkron Saldo Real/i })).toBeVisible();
   });
 
   test('TESTNET 1:1 PARITY & LIVE NEWS SENTIMENT: Dedicated Testnet L2 orderbook, 4/4 Testnet venues online, and breaking news integrated into position defense', async ({
@@ -366,20 +362,20 @@ test.describe('Issues #46-#51 End-to-End Real-Money Integrity & Automation Contr
     await expect(page.getByRole('button', { name: /WHALE INFLOW/ })).toBeVisible();
 
     // 2. Switch to TESTNET: Paper positions MUST NOT bleed into TESTNET (0/3 slots), simulator buttons hidden, AUTO-AGENT OFF
-    await page.getByRole('button', { name: 'TESTNET', exact: true }).click();
+    await page.getByRole('button', { name: /^Testnet$/i }).click();
     await expect(page.getByText(/ACTIVE POSITIONS \[TESTNET\] \(0\/3 SLOTS\)/)).toBeVisible();
     await expect(page.getByRole('button', { name: /WHALE INFLOW/ })).toHaveCount(0);
     await expect(page.getByTestId('kill-switch')).toHaveCount(0);
     await expect(page.getByRole('button', { name: /AUTO-AGENT: OFF/ })).toBeVisible();
 
     // 3. Switch to REAL MONEY: strictly isolated (0/3 slots), simulator buttons hidden, AUTO-AGENT OFF
-    await page.getByRole('button', { name: /REAL MONEY/ }).click();
+    await page.getByRole('button', { name: /Real Money/i }).click();
     await expect(page.getByText(/ACTIVE POSITIONS \[🔥 REAL MONEY\] \(0\/3 SLOTS\)/)).toBeVisible();
     await expect(page.getByRole('button', { name: /WHALE INFLOW/ })).toHaveCount(0);
     await expect(page.getByRole('button', { name: /AUTO-AGENT: OFF/ })).toBeVisible();
 
     // 4. Switch back to PAPER: Paper positions are still intact (zero cross-mode data loss!)
-    await page.getByRole('button', { name: 'PAPER', exact: true }).click();
+    await page.getByRole('button', { name: /^Paper$/i }).click();
     await expect(page.getByText(/ACTIVE POSITIONS \[PAPER\] \(3\/3 SLOTS\)/)).toBeVisible();
 
     // 5. Verify strictLiveOnly news guard never injects static INITIAL_VERIFIED_NEWS

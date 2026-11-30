@@ -97,10 +97,10 @@ import { WalletConnectModal } from './components/WalletConnectModal';
 
 const workspaceTabs = [
   { id: 'TERMINAL_DESK', label: 'Trading Desk', icon: CandlestickChart },
-  { id: 'DEX_SCREENER', label: 'DEX Screener', icon: Compass },
-  { id: 'AGENT_SKILLS', label: 'AI & Risk', icon: BrainCircuit },
+  { id: 'DEX_SCREENER', label: 'Market Scanner', icon: Compass },
+  { id: 'AGENT_SKILLS', label: 'AI Automation', icon: BrainCircuit },
   { id: 'PORTFOLIO_LOG', label: 'Execution Log', icon: ClipboardList },
-  { id: 'PORTFOLIO_PROFILE', label: 'Portfolio', icon: Wallet },
+  { id: 'PORTFOLIO_PROFILE', label: 'Binance Wallet', icon: Wallet },
 ] as const;
 
 function buildMarketPairFromDexPool(
@@ -728,7 +728,7 @@ export function App({
           activePair.binanceSymbol,
           chartTimeframe,
           isMacroTf ? 2500 : 1200,
-          { fullHistory: isMacroTf, refPrice }
+          { fullHistory: isMacroTf, refPrice, useTestnet: executionEnv === 'EXCHANGE_TESTNET' }
         );
       }
       if (!mounted || reqId !== candleReqSeqRef.current) return;
@@ -749,10 +749,9 @@ export function App({
         }));
 
         // Layer 2 Client Price Integrity Guard:
-        // Authoritative on-chain sources (Hyperliquid L1 / On-Chain DEX) or pre-snapshot cold boot always sync live price;
-        // secondary fallbacks are guarded within +/- 12% of live on-chain snapshot price!
+        // Authoritative Binance USDT-M Futures/Spot (and on-chain) candles stay 1:1 synchronized with live price;
         const isAuthoritativeOnChain = Boolean(
-          res.source && /^(HYPERLIQUID_L1|ONCHAIN_DEX|ONCHAIN_SWAPS)/.test(res.source)
+          res.source && /^(BINANCE_PERP|BINANCE_TESTNET_PERP|BINANCE_SPOT|BINANCE_TESTNET_SPOT|HYPERLIQUID_L1|ONCHAIN_DEX|ONCHAIN_SWAPS)/.test(res.source)
         );
         setMarkets((prev) =>
           prev.map((m) => {
@@ -791,43 +790,81 @@ export function App({
       mounted = false;
       clearInterval(interval);
     };
-  }, [activePair.symbol, activePair.hlCoin, activePair.binanceSymbol, chartTimeframe, candleKey]);
+  }, [activePair.symbol, activePair.hlCoin, activePair.binanceSymbol, chartTimeframe, candleKey, executionEnv]);
 
-  // 1B. Batch Real OHLCV Candle Sync for Top Scanner Markets (Ensures Multi-Market TA uses 100% Real Exchange Candles)
+  // 1B. Dynamic All-Market Binance OHLCV Candle Rotation Scanner (Rotates across Top 80+ liquid Binance pairs!)
+  // Ensures the Autonomous Agent can analyze and enter ANY liquid Binance USDT-M market — not just 15 hardcoded coins.
+  const scannerCohortIdxRef = useRef<number>(0);
   useEffect(() => {
     let mounted = true;
+    const isTestnetFeed = executionEnv === 'EXCHANGE_TESTNET';
     const syncBatchScannerCandles = async () => {
       try {
+        const liveLiquidMarkets = marketsRef.current
+          .filter(
+            (m) =>
+              m.price > 0 &&
+              Boolean(m.binanceSymbol) &&
+              m.binanceSymbol.endsWith('USDT') &&
+              m.liquidityScore >= Math.min(60, minLiquidityScoreGate)
+          )
+          .sort(
+            (a, b) =>
+              (b.volume24hUsd || 0) * (1 + Math.min(2, Math.abs(b.change24h || 0) / 8)) -
+              (a.volume24hUsd || 0) * (1 + Math.min(2, Math.abs(a.change24h || 0) / 8))
+          )
+          .slice(0, 80);
+
+        const coreSyms = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'BNBUSDT', 'DOGEUSDT', 'SUIUSDT', 'ADAUSDT'];
+        const cohortSize = 12;
+        const startIdx = (scannerCohortIdxRef.current * cohortSize) % Math.max(1, liveLiquidMarkets.length);
+        scannerCohortIdxRef.current += 1;
+        const rotatingBatch = liveLiquidMarkets
+          .slice(startIdx, startIdx + cohortSize)
+          .map((m) => m.binanceSymbol.toUpperCase());
+        const batchSymbols = Array.from(new Set([...coreSyms.slice(0, 6), ...rotatingBatch])).slice(0, 18);
+
         const res = await fetch(
-          '/api/live/batch-candles?coins=BTC,ETH,SOL,HYPE,XRP,BNB,DOGE,ADA,AVAX,LINK,SUI,TAO,kPEPE,ONDO,AAVE,ARB,JUP,RAY&interval=15m&limit=64'
+          `/api/live/batch-candles?symbols=${encodeURIComponent(batchSymbols.join(','))}&interval=15m&limit=64&testnet=${isTestnetFeed ? '1' : '0'}`
         );
         if (!res.ok || !mounted) return;
         const data = await res.json();
-        if (data?.ok && data.candlesByCoin && typeof data.candlesByCoin === 'object') {
+        const bySym: Record<string, CandlePoint[]> = data?.candlesBySymbol || {};
+        const byCoin: Record<string, CandlePoint[]> = data?.candlesByCoin || {};
+        if (data?.ok && (Object.keys(bySym).length > 0 || Object.keys(byCoin).length > 0)) {
+          const syncedBinSyms = new Set<string>();
           const syncedBaseCoins = new Set<string>();
           setCandlesMap((prev) => {
             const next = { ...prev };
-            for (const [coin, candles] of Object.entries(data.candlesByCoin)) {
-              if (Array.isArray(candles) && candles.length > 0) {
-                const cleanBase = coin.replace(/^k(?=[A-Z]{2,})/, '');
-                const sym =
-                  cleanBase === 'HYPE'
-                    ? 'HYPE-USDC'
-                    : cleanBase === 'JUP' || cleanBase === 'RAY'
-                      ? `${cleanBase}-SOL`
-                      : `${cleanBase}-PERP`;
-                syncedBaseCoins.add(cleanBase.toUpperCase());
-                next[coin] = candles as CandlePoint[];
-                if (!next[`${sym}_15m`]) {
-                  next[`${sym}_15m`] = candles as CandlePoint[];
-                }
+            for (const [binSym, candles] of Object.entries(bySym)) {
+              if (!Array.isArray(candles) || candles.length === 0) continue;
+              const upperSym = binSym.toUpperCase();
+              syncedBinSyms.add(upperSym);
+              const matchedMkt = marketsRef.current.find(
+                (m) => m.binanceSymbol.toUpperCase() === upperSym
+              );
+              const cleanBase = upperSym.replace(/^1000/, '').replace(/USDT$/, '');
+              syncedBaseCoins.add(cleanBase);
+              const termSym = matchedMkt?.symbol || `${cleanBase}-PERP`;
+              const hlKey = matchedMkt?.hlCoin || (upperSym.startsWith('1000') ? `k${cleanBase}` : cleanBase);
+              next[hlKey] = candles;
+              next[`${termSym}_15m`] = candles;
+            }
+            for (const [coin, candles] of Object.entries(byCoin)) {
+              if (!Array.isArray(candles) || candles.length === 0) continue;
+              const cleanBase = coin.replace(/^k(?=[A-Z]{2,})/, '').toUpperCase();
+              syncedBaseCoins.add(cleanBase);
+              next[coin] = candles;
+              if (!next[`${cleanBase}-PERP_15m`]) {
+                next[`${cleanBase}-PERP_15m`] = candles;
               }
             }
             return next;
           });
-          if (syncedBaseCoins.size > 0) {
+          if (syncedBinSyms.size > 0 || syncedBaseCoins.size > 0) {
             setMarkets((prev) =>
               prev.map((m) =>
+                syncedBinSyms.has(m.binanceSymbol.toUpperCase()) ||
                 syncedBaseCoins.has(m.baseAsset.toUpperCase())
                   ? { ...m, hasRealCandles: true }
                   : m
@@ -841,20 +878,21 @@ export function App({
     };
 
     syncBatchScannerCandles();
-    const timer = setInterval(syncBatchScannerCandles, 22_000);
+    const timer = setInterval(syncBatchScannerCandles, 12_000);
     return () => {
       mounted = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [executionEnv, minLiquidityScoreGate]);
 
-  // 2. Live Backend Gateway Snapshot Sync (Hyperliquid L1 + Binance 24h + HLP Whale Vault + DexScreener)
+  // 2. End-to-End Binance-Native Live Market, Funding, Whale Tape & BSC On-Chain Sync
   useEffect(() => {
     let mounted = true;
     let anchoredInitialPositions = false;
+    const isTestnetSnap = executionEnv === 'EXCHANGE_TESTNET';
 
     const syncRealBackend = async () => {
-      const snap = await fetchBackendRealSnapshot();
+      const snap = await fetchBackendRealSnapshot(isTestnetSnap);
       if (!mounted) return;
 
       if (snap.ok && snap.hlAssets) {
@@ -1058,7 +1096,7 @@ export function App({
       mounted = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [executionEnv]);
 
   // 3. Live Merged L2 Orderbook Sync from Backend (/api/live/orderbook, 1:1 Testnet/Mainnet aware)
   useEffect(() => {
@@ -1138,7 +1176,7 @@ export function App({
     const fallbackBinSym = /^k[A-Z]{2,}$/.test(rawBase)
       ? `1000${rawBase.slice(1)}USDT`
       : `${rawBase.toUpperCase()}USDT`;
-    const binSym = matchedMkt?.binanceSymbol || fallbackBinSym;
+    const binSym = pos.binanceSymbol || matchedMkt?.binanceSymbol || fallbackBinSym;
     // Always derive Testnet/Mainnet from the position's OWN executionEnv (never active UI tab!)
     const posEnv = resolveRecordExecutionEnv(pos);
     const useTestnetEnv = posEnv === 'EXCHANGE_TESTNET';
@@ -1317,10 +1355,11 @@ export function App({
         const posEnv = resolveRecordExecutionEnv(pos);
         const posUseTestnet = posEnv === 'EXCHANGE_TESTNET';
         const mkt = marketsRef.current.find((m) => m.symbol === pos.symbol);
+        const resolvedBinSym = pos.binanceSymbol || mkt?.binanceSymbol;
         const st = await fetchRealOrderStatusOnVenue({
           exchange: pos.exchange,
           symbol: pos.symbol,
-          binanceSymbol: mkt?.binanceSymbol,
+          binanceSymbol: resolvedBinSym,
           orderId: pos.orderId!,
           marketType: pos.venueMode === 'SPOT' ? 'SPOT' : pos.marketType,
           venueMode: pos.venueMode,
@@ -1331,6 +1370,28 @@ export function App({
         if (st.orderState === 'CANCELED') {
           setPositions((prev) => prev.filter((p) => p.id !== pos.id));
           setCommandFeedback(`[ORDER CANCELED/EXPIRED] Resting Post-Only ${pos.symbol} (#${pos.orderId}) dibatalkan di ${pos.exchange}.`);
+        } else if (st.orderState === 'RESTING' && (st.filledQty || 0) <= 0) {
+          // Auto-cancel stale unfilled Post-Only orders after 60s so a single-slot account ($8) never gets stuck!
+          const openedTs = Number((pos.id.match(/(\d{13})/) || [])[1] || 0);
+          if (openedTs > 0 && Date.now() - openedTs > 60_000) {
+            const cancelStale = await cancelRealOrderOnVenue({
+              exchange: pos.exchange,
+              symbol: pos.symbol,
+              binanceSymbol: resolvedBinSym,
+              orderId: pos.orderId!,
+              marketType: pos.venueMode === 'SPOT' ? 'SPOT' : pos.marketType,
+              venueMode: pos.venueMode,
+              wallets,
+              useTestnet: posUseTestnet,
+              rowOwnerScope: pos.rlsOwnerScope,
+            });
+            if (mounted && (cancelStale.ok || cancelStale.alreadyClosed)) {
+              setPositions((prev) => prev.filter((p) => p.id !== pos.id));
+              setCommandFeedback(
+                `[AUTO-CANCEL STALE MAKER] Order Post-Only ${pos.symbol} (#${pos.orderId}) belum terisi >60 dtk — dibatalkan otomatis agar slot bebas kembali.`
+              );
+            }
+          }
         } else if (st.orderState === 'FILLED' || (st.orderState === 'PARTIALLY_FILLED' && (st.filledQty || 0) > 0)) {
           const confirmedQty = st.filledQty && st.filledQty > 0 ? st.filledQty : pos.requestedQty || pos.executedQty;
           const confirmedPx = st.executedPrice && st.executedPrice > 0 ? st.executedPrice : pos.entryPrice;
@@ -1535,7 +1596,8 @@ export function App({
     isExplicitUserEntry = true,
     sizeUsdOverride?: number,
     marketTypeOverride?: MarketType,
-    exchangeOverride?: ExchangeId
+    exchangeOverride?: ExchangeId,
+    consensusLevels?: { stopLossPrice?: number; takeProfitPrice?: number }
   ): Promise<boolean> => {
     const targetPair = targetPairOverride || activePair;
     const rawLeverage = leverageOverride || leverageInput;
@@ -1691,6 +1753,7 @@ export function App({
           price: entry,
           leverage: targetLeverage,
           makerOnly: makerOnlyMode,
+          allowMarketFallbackOnGtxReject: !isExplicitUserEntry,
           marketType: resolvedMarketType,
           venueMode: resolvedVenueMode,
           baseTokenAddress:
@@ -1749,21 +1812,40 @@ export function App({
 
     const finalLeverage = resolvedVenueMode === 'SPOT' ? 1 : targetLeverage;
     const slPriceMoveRatio = Math.max(
-      0.004,
+      0.0045,
       Math.abs(maxMicroLossScratchPct || 2.5) / (100 * Math.max(1, finalLeverage))
     );
-    const initialProtectiveStop = formatSmartPrice(
+    const hardCapStop = formatSmartPrice(
       side === 'LONG'
         ? executedPrice * (1 - slPriceMoveRatio)
         : executedPrice * (1 + slPriceMoveRatio)
     );
+    // Respect Agent's structural Stop-Loss when tighter than hard cap (and at least 0.45% away from entry noise)
+    const rawAgentSl = consensusLevels?.stopLossPrice;
+    const minNoiseStop = formatSmartPrice(
+      side === 'LONG' ? executedPrice * 0.9955 : executedPrice * 1.0045
+    );
+    const initialProtectiveStop =
+      typeof rawAgentSl === 'number' && Number.isFinite(rawAgentSl) && rawAgentSl > 0
+        ? side === 'LONG'
+          ? formatSmartPrice(Math.max(hardCapStop, Math.min(minNoiseStop, rawAgentSl)))
+          : formatSmartPrice(Math.min(hardCapStop, Math.max(minNoiseStop, rawAgentSl)))
+        : hardCapStop;
     const minTpPriceMoveRatio =
       Math.max(1, autoTakeProfitTriggerPct) / (100 * Math.max(1, finalLeverage));
-    const tp = formatSmartPrice(
+    const defaultTp = formatSmartPrice(
       side === 'LONG'
         ? executedPrice * (1 + minTpPriceMoveRatio * 1.6)
         : Math.max(executedPrice * 0.25, executedPrice * (1 - minTpPriceMoveRatio * 1.6))
     );
+    const rawAgentTp = consensusLevels?.takeProfitPrice;
+    const tp =
+      typeof rawAgentTp === 'number' &&
+      Number.isFinite(rawAgentTp) &&
+      ((side === 'LONG' && rawAgentTp > executedPrice * 1.005) ||
+        (side === 'SHORT' && rawAgentTp > 0 && rawAgentTp < executedPrice * 0.995))
+        ? formatSmartPrice(rawAgentTp)
+        : defaultTp;
 
     const newPos: AgentPosition = stampPositionWithRls(
       {
@@ -1772,6 +1854,7 @@ export function App({
         isRealMoney: isReal,
         executionEnv,
         symbol: targetPair.symbol,
+        binanceSymbol: targetPair.binanceSymbol,
         side,
         marketType: resolvedVenueMode === 'SPOT' ? 'SPOT' : targetPair.marketType,
         exchange: resolvedExchange,
@@ -2006,7 +2089,13 @@ export function App({
         }
 
         chosen = {
-          candidate: { ...cand, market: verifiedPair, side: finalSide },
+          candidate: {
+            ...cand,
+            market: verifiedPair,
+            side: finalSide,
+            stopLossPrice: fullConsensus.stopLossPrice,
+            takeProfitPrice: fullConsensus.takeProfit1,
+          },
           exchange: venueRes.exchange,
           marketType: venueRes.marketType,
           leverage: effLev,
@@ -2031,7 +2120,11 @@ export function App({
           false,
           chosen.sizeUsd,
           chosen.marketType,
-          chosen.exchange
+          chosen.exchange,
+          {
+            stopLossPrice: chosen.candidate.stopLossPrice,
+            takeProfitPrice: chosen.candidate.takeProfitPrice,
+          }
         );
       } finally {
         autonomousEntryInFlightRef.current = false;
@@ -2251,7 +2344,7 @@ export function App({
       const fallbackBinSym = /^k[A-Z]{2,}$/.test(rawBase)
         ? `1000${rawBase.slice(1)}USDT`
         : `${rawBase.toUpperCase()}USDT`;
-      const binSym = matchedMkt?.binanceSymbol || fallbackBinSym;
+      const binSym = pos.binanceSymbol || matchedMkt?.binanceSymbol || fallbackBinSym;
 
       // Case A (#49): Unfilled resting Post-Only order -> CANCEL limit order on exchange (do NOT send Market close!)
       if (pos.orderState === 'RESTING' && pos.orderId) {
@@ -3047,15 +3140,15 @@ export function App({
 
   const totalUnrealizedPnl = envPositions.reduce((acc, p) => acc + p.unrealizedPnlUsd, 0);
   const totalRealizedPnl = envClosedTrades.reduce((acc, c) => acc + c.realizedPnlUsd, 0);
-  const connectedWalletsCount = wallets.filter((w) => w.connected).length;
-  const verifiedRealCount = wallets.filter((w) => w.verifiedReal).length;
-  const trustWalletState = wallets.find((w) => w.id === 'trust') || wallets[0];
-  const phantomWalletState = wallets.find((w) => w.id === 'phantom');
-  const activeProfileAddress =
-    trustWalletState?.credentials?.walletAddress ||
-    phantomWalletState?.credentials?.walletAddress ||
-    trustWalletState?.addressOrKeyId ||
-    '0x71C...9A4E';
+  const binanceWalletState = wallets.find((w) => w.id === 'binance_api') || wallets[0];
+  const connectedWalletsCount = binanceWalletState?.connected ? 1 : 0;
+  const verifiedRealCount = binanceWalletState?.verifiedReal ? 1 : 0;
+  const trustWalletState = binanceWalletState;
+  const activeProfileAddress = binanceWalletState?.verifiedReal
+    ? binanceWalletState.credentials?.useTestnet
+      ? 'Binance Testnet'
+      : 'Binance Mainnet'
+    : 'Binance Paper';
 
   return (
     <div
@@ -3127,27 +3220,27 @@ export function App({
           )}
         </div>
 
-        {/* Right Execution Mode Switcher, Flexible Network Selector, Profile & Portfolio Pill */}
-        <div className="flex flex-nowrap lg:flex-wrap items-center gap-1.5 text-[10px] max-w-full w-full lg:w-auto overflow-x-auto no-scrollbar touch-scroll-x pb-0.5 lg:pb-0">
-          <div className="flex items-center bg-[#040609] border border-[#1E2736] p-0.5 shrink-0">
+        {/* Right Execution Mode Switcher, Binance Sync Equity & API Vault */}
+        <div className="flex flex-nowrap lg:flex-wrap items-center gap-2 text-[10.5px] max-w-full w-full lg:w-auto overflow-x-auto no-scrollbar touch-scroll-x pb-0.5 lg:pb-0">
+          <div className="flex items-center bg-[#0B0E14] border border-white/[0.08] rounded-lg p-0.5 shrink-0">
             {(
               [
-                { id: 'PAPER_SANDBOX', label: 'PAPER' },
-                { id: 'EXCHANGE_TESTNET', label: 'TESTNET' },
-                { id: 'REAL_MAINNET', label: '🔥 REAL MONEY' },
+                { id: 'PAPER_SANDBOX', label: 'Paper' },
+                { id: 'EXCHANGE_TESTNET', label: 'Testnet' },
+                { id: 'REAL_MAINNET', label: 'Real Money' },
               ] as const
             ).map((env) => (
               <button
                 key={env.id}
                 onClick={() => handleSwitchExecutionEnv(env.id)}
-                className={`px-2 py-0.5 font-extrabold transition-colors whitespace-nowrap ${
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap ${
                   executionEnv === env.id
                     ? env.id === 'REAL_MAINNET'
-                      ? 'bg-[#FF1744] text-white'
+                      ? 'bg-[#F6465D] text-white'
                       : env.id === 'EXCHANGE_TESTNET'
-                        ? 'bg-[#00E5FF] text-black'
-                        : 'bg-[#00E676] text-black'
-                    : 'text-[#94A3B8] hover:text-white'
+                        ? 'bg-[#38BDF8] text-[#0B0E14]'
+                        : 'bg-[#0ECB81] text-[#07140E]'
+                    : 'text-[#848E9C] hover:text-[#EAECEF]'
                 }`}
               >
                 {env.label}
@@ -3155,63 +3248,48 @@ export function App({
             ))}
           </div>
 
-          {/* 1-Click Flexible Network Switcher Dropdown (Prevents ChainID Mismatch!) */}
-          <div className="hidden md:flex items-center bg-[#06111F] border border-[#00E5FF]/50 px-1.5 py-0.5">
-            <span className="text-[#00E5FF] font-extrabold mr-1">NET:</span>
-            <select
-              value={trustWalletState?.activeChainId || 42161}
-              onChange={(e) => handleQuickNetworkSwitch(Number(e.target.value))}
-              className="bg-[#06111F] text-[#F8FAFC] font-extrabold text-[10px] focus:outline-none cursor-pointer"
-              title="Pilih jaringan fleksibel untuk Trust Wallet (Auto-Sync ChainID)"
-            >
-              {FLEXIBLE_EVM_NETWORKS.map((net) => (
-                <option key={net.chainId} value={net.chainId}>
-                  {net.shortName} (Gas {net.avgGasFee})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Prominent Trader Profile & Portfolio Pill */}
+          {/* Dedicated Single-Wallet Binance Equity & Sync Pill */}
           <button
             onClick={() => setActiveTopTab('PORTFOLIO_PROFILE')}
-            className={`px-2.5 py-1 font-extrabold text-[10px] border flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+            className={`px-3 py-1.5 rounded-lg font-medium text-[11px] border flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTopTab === 'PORTFOLIO_PROFILE'
-                ? 'bg-[#FF9F1C] text-black border-[#FF9F1C]'
-                : 'bg-[#0C1424] hover:bg-[#162238] text-[#00E676] border-[#00E676]/60'
+                ? 'bg-[#F0B90B]/15 text-[#F0B90B] border-[#F0B90B]/40'
+                : 'bg-[#11161F] hover:bg-[#171D28] text-[#EAECEF] border-white/[0.08]'
             }`}
-            title="Buka Menu Profile Wallet, Portofolio Multi-Chain & Pengaturan Jaringan"
+            title="Buka Dashboard Binance Spot & Futures Wallet"
           >
-            <span>👤 PROFILE:</span>
-            <span className={activeTopTab === 'PORTFOLIO_PROFILE' ? 'text-black' : 'text-white'}>
-              {activeProfileAddress.startsWith('0x') && activeProfileAddress.length > 14
-                ? `${activeProfileAddress.slice(0, 6)}...${activeProfileAddress.slice(-4)}`
-                : activeProfileAddress.split(' ')[0]}
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                binanceWalletState?.verifiedReal ? 'bg-[#0ECB81]' : 'bg-[#F0B90B]'
+              }`}
+            />
+            <span className="text-[#848E9C]">{activeProfileAddress}</span>
+            <span className="text-white/20">|</span>
+            <span className="font-mono font-semibold text-[#0ECB81]">
+              ${totalPortfolioEquityUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </span>
-            <span className={activeTopTab === 'PORTFOLIO_PROFILE' ? 'text-black/60' : 'text-[#FF9F1C]'}>|</span>
-            <span>💼 {formatDepthOrVol(totalPortfolioEquityUsd)}</span>
           </button>
 
           <button
             onClick={() => setIsWalletModalOpen(true)}
             data-testid="wallet-modal-trigger"
-            className={`px-2 py-1 font-extrabold text-[10px] border transition-colors whitespace-nowrap ${
+            className={`px-3 py-1.5 rounded-lg font-semibold text-[11px] border transition-colors whitespace-nowrap shrink-0 ${
               verifiedRealCount > 0
-                ? 'bg-[#00E676] text-black border-[#00E676]'
-                : 'bg-[#141B29] hover:bg-[#FF9F1C] hover:text-black text-[#FF9F1C] border-[#FF9F1C]'
+                ? 'bg-[#0ECB81]/15 hover:bg-[#0ECB81]/25 text-[#0ECB81] border-[#0ECB81]/40'
+                : 'bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E14] border-[#F0B90B]'
             }`}
           >
-            WALLETS ({verifiedRealCount > 0 ? `${verifiedRealCount} REAL` : `${connectedWalletsCount}/6`})
+            {verifiedRealCount > 0 ? '✓ Binance API Live' : 'Connect Binance API'}
           </button>
 
           {envPositions.length > 0 && (
             <button
               onClick={handleEmergencyFlattenAll}
               data-testid="kill-switch"
-              className="px-2 py-1 bg-[#FF1744] hover:bg-[#ff4569] text-white font-extrabold text-[10px] whitespace-nowrap"
+              className="px-2.5 py-1.5 rounded-lg bg-[#F6465D] hover:bg-[#ff5c72] text-white font-semibold text-[11px] whitespace-nowrap shrink-0"
               title={`Tutup semua posisi terbuka pada mode ${executionEnv} & hentikan bot seketika`}
             >
-              🚨 KILL SWITCH
+              Kill Switch
             </button>
           )}
         </div>
@@ -3565,10 +3643,10 @@ export function App({
                 <div className="flex flex-nowrap sm:flex-wrap items-center gap-x-3.5 sm:gap-x-4 gap-y-1 min-w-0 max-w-full overflow-x-auto no-scrollbar touch-scroll-x">
                   {(
                     [
-                      { id: 'OVERVIEW', label: 'OVERVIEW & CHART' },
-                      { id: 'ORDERBOOK_L2', label: 'MULTI-EXCHANGE ORDERBOOK' },
-                      { id: 'WHALE_TAPE', label: 'ON-CHAIN WHALE TAPE' },
-                      { id: 'AGENT_BRAIN', label: `AGENT BRAIN (${brainDecisions.length})` },
+                      { id: 'OVERVIEW', label: 'CHART & TA' },
+                      { id: 'ORDERBOOK_L2', label: 'BINANCE ORDERBOOK L2' },
+                      { id: 'WHALE_TAPE', label: 'BINANCE WHALE TAPE' },
+                      { id: 'AGENT_BRAIN', label: `AI CONSENSUS (${brainDecisions.length})` },
                     ] as const
                   ).map((st) => (
                     <button
@@ -5832,389 +5910,196 @@ export function App({
           );
         })()}
 
-        {/* TAB 5: TRADER PROFILE, MULTI-CHAIN PORTFOLIO & FLEXIBLE NETWORK HUB */}
-        {activeTopTab === 'PORTFOLIO_PROFILE' && (
-          <div key="PORTFOLIO_PROFILE" className="anim-panel p-2.5 sm:p-4 lg:h-full overflow-y-auto bg-[#06080C] space-y-4">
-            {/* Top Header Banner */}
-            <div className="flex flex-wrap items-center justify-between border-b border-[#1E2736] pb-3 gap-2">
-              <div>
-                <h2 className="text-xs sm:text-sm font-extrabold text-[#FF9F1C] uppercase flex flex-wrap items-center gap-2">
-                  <span>👤 TRADER PROFILE, MULTI-CHAIN PORTFOLIO & FLEXIBLE NETWORK ROUTER</span>
-                  <span className="px-2 py-0.5 bg-[#00E676]/15 border border-[#00E676] text-[#00E676] text-[10px]">
-                    ✓ EIP-712 AUTO-CHAIN-ID SYNC ACTIVE
-                  </span>
-                </h2>
-                <p className="text-[11px] sm:text-xs text-[#94A3B8] mt-0.5">
-                  Pusat kendali identitas Wallet (Trust Wallet & Phantom), rincian saldo aset lintas
-                  jaringan (Multi-Chain Portfolio), dan pemilih jaringan paling fleksibel tanpa
-                  error ChainID.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  onClick={() => handleQuickConnectExtension('trust')}
-                  disabled={isSyncingProfile}
-                  className="px-3 py-1.5 bg-[#00E5FF] hover:bg-[#33ecff] text-black font-extrabold text-xs"
-                >
-                  {isSyncingProfile ? 'SYNCING...' : '⚡ 1-CLICK SYNC TRUST WALLET'}
-                </button>
-                <button
-                  onClick={() => handleQuickConnectExtension('phantom')}
-                  disabled={isSyncingProfile}
-                  className="px-3 py-1.5 bg-[#141E30] hover:bg-[#FF9F1C] hover:text-black text-[#FF9F1C] border border-[#FF9F1C] font-extrabold text-xs"
-                >
-                  ⚡ SYNC PHANTOM (SOL)
-                </button>
-                <button
-                  onClick={() => setIsWalletModalOpen(true)}
-                  className="px-3 py-1.5 bg-[#0D131F] hover:bg-[#1A253A] text-white border border-[#2A3952] font-extrabold text-xs"
-                >
-                  ⚙️ KELOLA SEMUA API & WALLET
-                </button>
-              </div>
-            </div>
-
-            {/* 4 Summary KPI Cards: Profile, Portfolio Equity, Active Network, PnL */}
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-              <div className="p-3 bg-[#090D15] border border-[#1E2B40]">
-                <div className="text-[10px] text-[#00E5FF] font-extrabold uppercase">
-                  IDENTITAS PROFILE WALLET AKTIF
-                </div>
-                <div className="text-sm font-extrabold text-white mt-1 truncate">
-                  {trustWalletState?.credentials?.walletAddress ||
-                    trustWalletState?.addressOrKeyId ||
-                    '0x71C...9A4E'}
-                </div>
-                <div className="text-[10.5px] text-[#94A3B8] mt-1">
-                  Solana:{' '}
-                  <strong className="text-[#FF9F1C]">
-                    {phantomWalletState?.addressOrKeyId || '7xQp...9mK2'}
-                  </strong>
-                </div>
-                <div className="mt-2 inline-block px-2 py-0.5 bg-[#00E676]/15 border border-[#00E676]/50 text-[#00E676] text-[9.5px] font-bold">
-                  NON-CUSTODIAL TRADE-ONLY
-                </div>
-              </div>
-
-              <div className="p-3 bg-[#090D15] border border-[#1E2B40]">
-                <div className="text-[10px] text-[#FF9F1C] font-extrabold uppercase">
-                  TOTAL UNIFIED PORTFOLIO EQUITY
-                </div>
-                <div className="text-xl font-extrabold text-[#00E676] mt-1">
-                  ${totalPortfolioEquityUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                </div>
-                <div className="text-[10.5px] text-[#94A3B8] mt-1">
-                  Tersebar di {connectedWalletsCount} Wallet & Exchange Aktif
-                </div>
-                <div className="mt-2 text-[10px] text-[#00E5FF] font-bold">
-                  Real Verified: {verifiedRealCount} / {wallets.length} Venue
-                </div>
-              </div>
-
-              <div className="p-3 bg-[#090D15] border border-[#1E2B40]">
-                <div className="text-[10px] text-[#D500F9] font-extrabold uppercase">
-                  JARINGAN EVM AKTIF (TRUST WALLET)
-                </div>
-                <div className="text-sm font-extrabold text-white mt-1">
-                  {trustWalletState?.activeChainName || 'Arbitrum One (L2)'}
-                </div>
-                <div className="text-[10.5px] text-[#00E676] font-bold mt-1">
-                  Chain ID: #{trustWalletState?.activeChainId || 42161} (Auto-Matched)
-                </div>
-                <div className="mt-2 text-[9.5px] text-[#94A3B8]">
-                  Bebas dari error <em>"Provided chainId does not match"</em>
-                </div>
-              </div>
-
-              <div className="p-3 bg-[#090D15] border border-[#1E2B40]">
-                <div className="text-[10px] text-[#00E676] font-extrabold uppercase">
-                  PORTFOLIO PNL & ACTIVE MARGIN
-                </div>
-                <div className="text-sm font-extrabold mt-1">
-                  Open:{' '}
-                  <span className={totalUnrealizedPnl >= 0 ? 'text-[#00E676]' : 'text-[#FF1744]'}>
-                    {formatSignedUsd(totalUnrealizedPnl)}
-                  </span>{' '}
-                  | Realized:{' '}
-                  <span className={totalRealizedPnl >= 0 ? 'text-[#00E676]' : 'text-[#FF1744]'}>
-                    {formatSignedUsd(totalRealizedPnl)}
-                  </span>
-                </div>
-                <div className="text-[10.5px] text-[#94A3B8] mt-1">
-                  Posisi Aktif ({executionEnv}): <strong className="text-white">{envPositions.length} Posisi</strong> ($
-                  {envPositions.reduce((s, p) => s + p.sizeUsd, 0).toLocaleString()})
-                </div>
-                <div className="mt-2 text-[9.5px] text-[#FF9F1C] font-bold">
-                  Zero-Slop Breakeven Guard: ON (+{autoBreakevenTriggerPct}%)
-                </div>
-              </div>
-            </div>
-
-            {/* Flexible Network Selection Matrix & Recommendation */}
-            <div className="p-3.5 bg-[#090D14] border border-[#1E2736] space-y-3">
-              <div className="flex flex-wrap items-center justify-between border-b border-[#1E2736] pb-2">
+        {/* TAB 5: DEDICATED SINGLE-WALLET BINANCE SPOT & FUTURES HUB */}
+        {activeTopTab === 'PORTFOLIO_PROFILE' && (() => {
+          const bWallet = binanceWalletState;
+          const growthPct = Math.min(100, Math.max(0, (totalPortfolioEquityUsd / 100) * 100));
+          const futuresEq = bWallet?.futuresEquityUsd ?? bWallet?.futuresBalanceUsd ?? 0;
+          const futuresFree = bWallet?.futuresBalanceUsd ?? 0;
+          const spotEq = bWallet?.spotEquityUsd ?? bWallet?.spotBalanceUsd ?? 0;
+          const spotFree = bWallet?.spotBalanceUsd ?? 0;
+          return (
+            <div key="PORTFOLIO_PROFILE" className="anim-panel p-4 sm:p-6 lg:h-full overflow-y-auto bg-[#0B0E14] space-y-5">
+              {/* Minimalist Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/[0.07]">
                 <div>
-                  <h3 className="text-xs font-extrabold text-[#00E5FF] uppercase">
-                    🌐 PILIH JARINGAN PALING FLEKSIBEL UNTUK SETIAP TRANSAKSI (1-CLICK NETWORK SWITCHER)
-                  </h3>
-                  <p className="text-[11px] text-[#94A3B8]">
-                    Klik tombol jaringan di bawah untuk langsung memindahkan jaringan Trust Wallet
-                    Anda, atau tetap di jaringan mana saja karena sistem kami otomatis menyesuaikan{' '}
-                    <code className="text-[#FF9F1C]">chainId</code> saat tanda tangan EIP-712.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 text-[10.5px]">
-                {FLEXIBLE_EVM_NETWORKS.map((net) => {
-                  const isCurrent = (trustWalletState?.activeChainId || 42161) === net.chainId;
-                  return (
-                    <div
-                      key={net.chainId}
-                      className={`p-2.5 border flex flex-col justify-between ${
-                        isCurrent
-                          ? 'bg-[#0C1914] border-[#00E676]'
-                          : 'bg-[#06090F] border-[#1A2436]'
+                  <div className="flex items-center gap-2.5">
+                    <h2 className="text-base font-semibold text-[#EAECEF] tracking-tight">
+                      Binance Spot &amp; Futures Account
+                    </h2>
+                    <span
+                      data-testid="portfolio-wallet-badge-binance_api"
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                        bWallet?.verifiedReal
+                          ? bWallet.credentials?.useTestnet
+                            ? 'bg-[#38BDF8]/15 text-[#38BDF8] border-[#38BDF8]/35'
+                            : 'bg-[#0ECB81]/15 text-[#0ECB81] border-[#0ECB81]/35'
+                          : 'bg-[#F0B90B]/15 text-[#F0B90B] border-[#F0B90B]/35'
                       }`}
                     >
-                      <div>
-                        <div className="flex items-center justify-between">
-                          <span className="font-extrabold text-white">{net.shortName}</span>
-                          <span className="px-1.5 py-[1px] bg-[#141E30] text-[#00E5FF] text-[9px] font-bold">
-                            ID: {net.chainId}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-[#FF9F1C] font-bold mt-1">
-                          Gas: {net.avgGasFee} • {net.speed}
-                        </div>
-                        <p className="text-[10px] text-[#94A3B8] mt-1 leading-snug">
-                          {net.bestUseCase}
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => handleQuickNetworkSwitch(net.chainId)}
-                        className={`mt-2.5 w-full py-1 font-extrabold text-[10px] border transition-colors ${
-                          isCurrent
-                            ? 'bg-[#00E676] text-black border-[#00E676]'
-                            : 'bg-[#101827] hover:bg-[#FF9F1C] hover:text-black text-[#FF9F1C] border-[#FF9F1C]/60'
-                        }`}
-                      >
-                        {isCurrent ? '✓ JARINGAN AKTIF' : `SWITCH KE ${net.shortName}`}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Multi-Chain & Multi-Exchange Portfolio Table */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              {/* Left 7 Cols: Connected Wallets & Exchanges Breakdown */}
-              <div className="lg:col-span-7 p-3.5 bg-[#090D14] border border-[#1E2736] space-y-2.5">
-                <div className="flex items-center justify-between border-b border-[#1E2736] pb-1.5">
-                  <span className="text-xs font-extrabold text-[#FF9F1C] uppercase">
-                    💼 DAFTAR PORTOFOLIO DOMPET & BURSA (MULTI-WALLET & CEX VAULT)
-                  </span>
-                  <span className="text-[10.5px] text-[#00E676] font-bold">
-                    Total: ${totalPortfolioEquityUsd.toLocaleString()}
-                  </span>
+                      {bWallet?.verifiedReal
+                        ? bWallet.credentials?.useTestnet
+                          ? 'TESTNET / DEMO LIVE'
+                          : 'REAL MAINNET LIVE'
+                        : 'PAPER SANDBOX'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#848E9C] mt-1">
+                    Single dedicated wallet — 100% data market, orderbook L2, candle OHLCV, whale tape, dan eksekusi otomatis tersinkronisasi end-to-end dengan Binance.
+                  </p>
                 </div>
-
-                <div className="divide-y divide-[#141C2B] text-xs">
-                  {wallets.map((w) => {
-                    const sharePct =
-                      totalPortfolioEquityUsd > 0
-                        ? Math.round((w.balanceUsd / totalPortfolioEquityUsd) * 100)
-                        : 0;
-                    return (
-                      <div
-                        key={w.id}
-                        className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-[#0D131E] px-2"
-                      >
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`w-2 h-2 rounded-full ${
-                                w.verifiedReal
-                                  ? 'bg-[#00E676]'
-                                  : w.connected
-                                    ? 'bg-[#FF9F1C]'
-                                    : 'bg-[#64748B]'
-                              }`}
-                            />
-                            <span className="font-extrabold text-white">{w.name}</span>
-                            <span
-                              data-testid={`portfolio-wallet-badge-${w.id}`}
-                              className={`px-1.5 py-[1px] text-[9.5px] font-bold ${
-                                w.verifiedReal
-                                  ? w.credentials?.useTestnet
-                                    ? 'bg-[#FF9F1C]/20 text-[#FF9F1C] border border-[#FF9F1C]/60'
-                                    : 'bg-[#00E676]/15 text-[#00E676] border border-[#00E676]/60'
-                                  : 'bg-[#131C2E] text-[#00E5FF]'
-                              }`}
-                            >
-                              {w.verifiedReal
-                                ? w.credentials?.useTestnet
-                                  ? 'TESTNET / DEMO'
-                                  : 'REAL MAINNET'
-                                : w.connected
-                                  ? 'CONNECTED'
-                                  : 'OFFLINE'}
-                            </span>
-                          </div>
-                          <div className="text-[10px] text-[#94A3B8]">
-                            Alamat / Key: <span className="text-[#FF9F1C]">{w.addressOrKeyId}</span> •{' '}
-                            {w.chainOrScope}
-                          </div>
-                          {w.verifiedReal && Array.isArray(w.chainBalances) && w.chainBalances.length > 0 && w.type === 'CEX_API' && (
-                            <div className="text-[9.5px] text-[#CBD5E1] flex flex-wrap gap-x-3 gap-y-0.5 pt-0.5">
-                              {w.chainBalances.map((cb) => (
-                                <span key={String(cb.chainId)}>
-                                  <strong className="text-[#00E5FF]">{cb.chainName}:</strong>{' '}
-                                  <span className="text-[#00E676] font-bold">
-                                    ${cb.totalChainUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                                  </span>{' '}
-                                  <span className="text-[#94A3B8]">({cb.stableSymbol})</span>
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between sm:justify-end gap-2.5 sm:gap-3 shrink-0">
-                          <div className="text-right">
-                            <div className="font-extrabold text-[#00E676]">
-                              ${w.balanceUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                            </div>
-                            <div className="text-[9.5px] text-[#64748B]">
-                              Alokasi: {sharePct}% Portofolio
-                            </div>
-                          </div>
-                          <button
-                            onClick={() => setIsWalletModalOpen(true)}
-                            className="px-2 py-1 bg-[#141E30] hover:bg-[#00E5FF] hover:text-black text-[#00E5FF] text-[10px] font-bold"
-                          >
-                            KONFIGURASI
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                <button
+                  onClick={() => setIsWalletModalOpen(true)}
+                  className="px-4 py-2 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E14] font-semibold text-xs transition-colors"
+                >
+                  Konfigurasi Binance API
+                </button>
               </div>
 
-              {/* Right 5 Cols: Per-Chain EVM & On-Chain Asset Breakdown */}
-              <div className="lg:col-span-5 p-3.5 bg-[#090D14] border border-[#1E2736] space-y-2.5">
-                <div className="flex items-center justify-between border-b border-[#1E2736] pb-1.5">
-                  <span className="text-xs font-extrabold text-[#00E5FF] uppercase">
-                    ⛓️ RINCIAN SALDO ON-CHAIN PER JARINGAN (EVM & L1)
-                  </span>
-                  <span className="text-[10px] text-[#94A3B8]">Live RPC Scanner</span>
+              {/* 4 Clean KPI Cards */}
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+                <div className="p-4 rounded-xl bg-[#11161F] border border-white/[0.07]">
+                  <div className="text-[11px] text-[#848E9C]">Total Equity ({executionEnv})</div>
+                  <div className="text-2xl font-mono font-semibold text-[#EAECEF] mt-1 tabular-nums">
+                    ${totalPortfolioEquityUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </div>
+                  <div className="text-[11px] text-[#0ECB81] mt-1.5">
+                    {bWallet?.verifiedReal ? 'Tersinkronisasi langsung dengan Binance API' : 'Saldo virtual Paper Sandbox'}
+                  </div>
                 </div>
 
-                <div className="space-y-2 text-[11px]">
-                  {(
-                    trustWalletState?.chainBalances || [
-                      {
-                        chainName: 'Hyperliquid L1 Native',
-                        chainId: 998,
-                        nativeSymbol: 'HYPE',
-                        nativeBalance: 120,
-                        stableSymbol: 'USDC (Perp+Spot)',
-                        stableBalanceUsd: 86500,
-                        totalChainUsd: 86500,
-                        recommendedFor:
-                          'Eksekusi Orderbook Perp/Spot Instan (0 Gas Fee, Latency < 50ms)',
-                      },
-                      {
-                        chainName: 'Arbitrum One (L2)',
-                        chainId: 42161,
-                        nativeSymbol: 'ETH',
-                        nativeBalance: 1.45,
-                        stableSymbol: 'USDC',
-                        stableBalanceUsd: 24500,
-                        totalChainUsd: 27720,
-                        recommendedFor:
-                          'Jaringan Utama Hyperliquid Bridge & Perp DEX (Gas < $0.01)',
-                      },
-                      {
-                        chainName: 'Solana Mainnet (Phantom)',
-                        chainId: 'SOL',
-                        nativeSymbol: 'SOL',
-                        nativeBalance: 185.5,
-                        stableSymbol: 'USDC',
-                        stableBalanceUsd: 27200,
-                        totalChainUsd: 42850,
-                        recommendedFor:
-                          'Jaringan Utama Jupiter V1 & Raydium CLMM Spot DEX (Gas ~$0.001)',
-                      },
-                      {
-                        chainName: 'BNB Smart Chain (BEP20)',
-                        chainId: 56,
-                        nativeSymbol: 'BNB',
-                        nativeBalance: 4.2,
-                        stableSymbol: 'USDT',
-                        stableBalanceUsd: 6400,
-                        totalChainUsd: 8960,
-                        recommendedFor:
-                          'Fleksibel untuk Transfer CEX Binance/Bybit & PancakeSwap DEX',
-                      },
-                      {
-                        chainName: 'Base Mainnet (L2)',
-                        chainId: 8453,
-                        nativeSymbol: 'ETH',
-                        nativeBalance: 0.5,
-                        stableSymbol: 'USDC',
-                        stableBalanceUsd: 1740,
-                        totalChainUsd: 2850,
-                        recommendedFor:
-                          'Sangat Cepat untuk Spot DEX Aerodrome/Uniswap (Gas < $0.005)',
-                      },
-                    ]
-                  ).map((cb, idx) => (
+                <div className="p-4 rounded-xl bg-[#11161F] border border-white/[0.07]">
+                  <div className="text-[11px] text-[#848E9C]">Tier Otomasi Posisi</div>
+                  <div className="text-base font-semibold text-[#F0B90B] mt-1">
+                    {balanceTierPolicy.tierLabel}
+                  </div>
+                  <div className="text-[11px] text-[#94A3B8] mt-1.5">
+                    Maks <strong className="text-[#EAECEF]">{effectiveMaxConcurrentPositions} posisi aktif</strong> • Maks Leverage {balanceTierPolicy.maxLeverage}x
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-xl bg-[#11161F] border border-white/[0.07]">
+                  <div className="text-[11px] text-[#848E9C]">PnL Terbuka &amp; Terealisasi</div>
+                  <div className="mt-1.5 flex items-baseline gap-2 font-mono text-base font-semibold">
+                    <span className={totalUnrealizedPnl >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+                      {formatSignedUsd(totalUnrealizedPnl)}
+                    </span>
+                    <span className="text-xs text-[#5E6673]">/</span>
+                    <span className={totalRealizedPnl >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'}>
+                      {formatSignedUsd(totalRealizedPnl)}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#848E9C] mt-1.5">
+                    {envPositions.length}/{effectiveMaxConcurrentPositions} posisi aktif • TP +{autoTakeProfitTriggerPct}% / SL {maxMicroLossScratchPct}%
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-xl bg-[#11161F] border border-white/[0.07]">
+                  <div className="flex items-center justify-between text-[11px] text-[#848E9C]">
+                    <span>Target Compounding $100</span>
+                    <span className="font-mono text-[#F0B90B]">{growthPct.toFixed(0)}%</span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-white/[0.06] mt-3 overflow-hidden">
                     <div
-                      key={`${cb.chainName}-${idx}`}
-                      className="p-2.5 bg-[#06090F] border border-[#182234] flex items-center justify-between"
-                    >
-                      <div>
-                        <div className="font-extrabold text-white">{cb.chainName}</div>
-                        <div className="text-[10px] text-[#94A3B8]">
-                          Native: <strong className="text-[#00E5FF]">{cb.nativeBalance} {cb.nativeSymbol}</strong> •{' '}
-                          {cb.stableSymbol}:{' '}
-                          <strong className="text-[#00E676]">
-                            ${cb.stableBalanceUsd.toLocaleString()}
-                          </strong>
-                        </div>
-                        <div className="text-[9.5px] text-[#64748B] mt-0.5">{cb.recommendedFor}</div>
+                      className="h-full rounded-full bg-gradient-to-r from-[#F0B90B] to-[#0ECB81]"
+                      style={{ width: `${growthPct}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-[#848E9C] mt-2 font-mono">
+                    <span>&lt;$10: 1 Pos</span>
+                    <span>$50: 2 Pos</span>
+                    <span>$100+: 3 Pos</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Sub-Account Detail & End-to-End Binance Sync Telemetry */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-7 p-4 rounded-xl bg-[#11161F] border border-white/[0.07] space-y-3">
+                  <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.06]">
+                    <span className="text-xs font-semibold text-[#EAECEF]">
+                      Rincian Dompet Binance (Spot &amp; USDT-M Futures)
+                    </span>
+                    <span className="text-[11px] font-mono text-[#848E9C]">
+                      {bWallet?.addressOrKeyId || 'Belum terverifikasi'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="p-3.5 rounded-lg bg-[#0D1118] border border-white/[0.06]">
+                      <div className="text-[10px] uppercase tracking-wider text-[#848E9C]">
+                        Binance USDT-M Futures
                       </div>
-                      <div className="text-right">
-                        <div className="font-extrabold text-[#FF9F1C]">
-                          ${cb.totalChainUsd.toLocaleString()}
-                        </div>
+                      <div className="text-xl font-mono font-semibold text-[#EAECEF] mt-1">
+                        ${futuresEq.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                      <div className="text-[11px] text-[#0ECB81] mt-1 font-mono">
+                        Free Margin: ${futuresFree.toFixed(2)} USDT
+                      </div>
+                      <div className="text-[10px] text-[#848E9C] mt-1">
+                        Mendukung LONG &amp; SHORT otomatis + Stop-Loss &amp; Breakeven native di exchange.
                       </div>
                     </div>
-                  ))}
+
+                    <div className="p-3.5 rounded-lg bg-[#0D1118] border border-white/[0.06]">
+                      <div className="text-[10px] uppercase tracking-wider text-[#848E9C]">
+                        Binance Spot Wallet
+                      </div>
+                      <div className="text-xl font-mono font-semibold text-[#EAECEF] mt-1">
+                        ${spotEq.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                      <div className="text-[11px] text-[#F0B90B] mt-1 font-mono">
+                        Free Cash: ${spotFree.toFixed(2)} USDT
+                      </div>
+                      <div className="text-[10px] text-[#848E9C] mt-1">
+                        Eksekusi Spot 1x tanpa risiko likuidasi saat akun Futures tidak aktif.
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-5 p-4 rounded-xl bg-[#11161F] border border-white/[0.07] space-y-2.5">
+                  <div className="flex items-center justify-between pb-2 border-b border-white/[0.06]">
+                    <span className="text-xs font-semibold text-[#EAECEF]">
+                      Status Sinkronisasi End-to-End Binance
+                    </span>
+                    <span className="text-[10px] font-semibold text-[#0ECB81]">● 100% SYNCED</span>
+                  </div>
+                  <div className="space-y-2 text-[11px]">
+                    {[
+                      { k: 'Mark Price & 24h Ticker', v: executionEnv === 'EXCHANGE_TESTNET' ? 'testnet.binancefuture.com' : 'fapi.binance.com' },
+                      { k: 'L2 Orderbook Depth (20×20)', v: 'Binance Native /fapi/v1/depth' },
+                      { k: 'OHLCV Klines & Taker CVD', v: 'Binance Native /fapi/v1/klines' },
+                      { k: 'Whale Tape & BNB Chain', v: 'Binance aggTrades + BSC RPC' },
+                      { k: 'Auto Profit Settlement', v: 'Langsung ke Binance Margin/Spot' },
+                    ].map((row) => (
+                      <div key={row.k} className="flex items-center justify-between py-1.5 border-b border-white/[0.04] last:border-0">
+                        <span className="text-[#848E9C]">{row.k}</span>
+                        <span className="font-mono text-[#EAECEF] text-[10.5px]">{row.v}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </main>
 
       {/* 5. BOTTOM TERMINAL STATUS BAR */}
-      <footer className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-2.5 sm:px-3 py-1 bg-[#080B10] border-t border-[#1E2736] text-[10px] text-[#94A3B8]">
+      <footer className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5 bg-[#0D1118] border-t border-white/[0.07] text-[10.5px] text-[#848E9C]">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-          <span className="text-[#FF9F1C] font-bold">V5.1 REAL-MARKET OHLCV & GATEWAY</span>
+          <span className="text-[#F0B90B] font-semibold">FINCEPT BINANCE ENGINE</span>
           <span className="hidden xl:inline">
-            VENUES: <strong className="text-white">HYPERLIQUID L1 • BINANCE • BYBIT • OKX • JUPITER • DEXSCREENER</strong>
+            SYNC: <strong className="text-[#EAECEF]">100% BINANCE FUTURES &amp; SPOT + BSC ON-CHAIN</strong>
           </span>
           <span className="hidden md:inline">
-            CHART: <strong className="text-[#00E5FF]">WHEEL/PINCH ZOOM + DRAG PAN + LIVE {chartTimeframe.toUpperCase()} KLINES</strong>
+            KLINES: <strong className="text-[#EAECEF]">{chartTimeframe.toUpperCase()} BINANCE TAKER CVD</strong>
           </span>
         </div>
-        <div className="flex items-center gap-2.5 shrink-0">
-          <span className="hidden sm:inline">ENV: {executionEnv}</span>
-          <span className="text-[#00E676] font-extrabold">● GATEWAY READY</span>
+        <div className="flex items-center gap-3 shrink-0 font-mono">
+          <span className="hidden sm:inline">{executionEnv}</span>
+          <span className="text-[#0ECB81] font-semibold">● BINANCE SYNCED</span>
         </div>
       </footer>
 

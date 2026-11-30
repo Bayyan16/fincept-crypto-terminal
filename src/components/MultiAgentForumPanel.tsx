@@ -48,6 +48,7 @@ export const MultiAgentForumPanel: React.FC<MultiAgentForumPanelProps> = ({
   >('CONSENSUS_4_AGENTS');
   const [selectedAgentId, setSelectedAgentId] = useState<SpecialistAgentId>('BLOOMBERG_NEWS');
   const [oppSearch, setOppSearch] = useState<string>('');
+  const [showVisuals, setShowVisuals] = useState<boolean>(true);
 
   const filteredOpps = topOpportunities
     .filter((item) => {
@@ -71,22 +72,22 @@ export const MultiAgentForumPanel: React.FC<MultiAgentForumPanelProps> = ({
   return (
     <div
       data-testid="multi-agent-forum"
-      className="flex flex-col gap-2.5 bg-[#070B12] border border-[#1E2B42] p-2.5 text-[10.5px]"
+      className="flex flex-col gap-3 bg-[#11161F] border border-white/[0.07] rounded-xl p-3.5 text-[11px]"
     >
-      {/* 1. Forum Header & Consensus Verdict Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1E2736]">
+      {/* 1. Minimalist Institutional Header & Consensus Verdict */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 pb-2.5 border-b border-white/[0.07]">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <span className="px-2 py-0.5 bg-[#FF9F1C] text-black font-extrabold text-[10px] shrink-0">
-            4-AGENT CONSENSUS FORUM
+          <span className="px-2 py-0.5 rounded-md bg-[#F0B90B]/15 border border-[#F0B90B]/35 text-[#F0B90B] font-semibold text-[10px] shrink-0">
+            4-AGENT AI CONSENSUS
           </span>
-          <span className="font-extrabold text-white text-xs truncate">
-            {consensus.symbol} — WAR-ROOM VERDICT
+          <span className="font-semibold text-[#EAECEF] text-xs truncate">
+            {consensus.symbol}
           </span>
           <span
             data-testid="forum-accuracy-badge"
-            className="px-1.5 py-0.5 bg-[#00E676]/15 border border-[#00E676] text-[#00E676] font-extrabold text-[9.5px]"
+            className="px-2 py-0.5 rounded-md bg-[#0ECB81]/12 border border-[#0ECB81]/30 text-[#0ECB81] font-mono text-[10px]"
           >
-            AKURASI POSISI: {consensus.positionAccuracyPct}% ({consensus.alignedAgentsCount}/4 AGENT • {consensus.checklistPassedCount}/8 CHECKLIST)
+            SKOR {consensus.positionAccuracyPct}% • {consensus.alignedAgentsCount}/4 AGENT • {consensus.checklistPassedCount}/8 SYARAT
           </span>
         </div>
 
@@ -94,74 +95,84 @@ export const MultiAgentForumPanel: React.FC<MultiAgentForumPanelProps> = ({
           <button
             data-testid="forum-tab-consensus"
             onClick={() => setActiveForumView('CONSENSUS_4_AGENTS')}
-            className={`px-2 py-0.5 font-extrabold text-[9.5px] border whitespace-nowrap shrink-0 ${
+            className={`px-2.5 py-1 rounded-lg font-medium text-[10.5px] border whitespace-nowrap shrink-0 transition-colors ${
               activeForumView === 'CONSENSUS_4_AGENTS'
-                ? 'bg-[#00E5FF] text-black border-[#00E5FF]'
-                : 'bg-[#0D1422] text-[#CBD5E1] border-[#1E2B40] hover:text-white'
+                ? 'bg-[#F0B90B]/15 text-[#F0B90B] border-[#F0B90B]/40'
+                : 'bg-[#0D1118] text-[#848E9C] border-white/[0.07] hover:text-[#EAECEF]'
             }`}
           >
-            🧠 4 AGENT FORUM
+            4-Agent Forum
           </button>
           <button
             data-testid="forum-tab-news"
             onClick={() => setActiveForumView('BLOOMBERG_NEWS_90_100')}
-            className={`px-2 py-0.5 font-extrabold text-[9.5px] border whitespace-nowrap shrink-0 ${
+            className={`px-2.5 py-1 rounded-lg font-medium text-[10.5px] border whitespace-nowrap shrink-0 transition-colors ${
               activeForumView === 'BLOOMBERG_NEWS_90_100'
-                ? 'bg-[#FF9F1C] text-black border-[#FF9F1C]'
-                : 'bg-[#0D1422] text-[#CBD5E1] border-[#1E2B40] hover:text-white'
+                ? 'bg-[#F0B90B]/15 text-[#F0B90B] border-[#F0B90B]/40'
+                : 'bg-[#0D1118] text-[#848E9C] border-white/[0.07] hover:text-[#EAECEF]'
             }`}
           >
-            📰 BLOOMBERG NEWS ({consensus.newsCredibilityAvg}% VALID)
+            News ({consensus.newsCredibilityAvg}%)
           </button>
           <button
             data-testid="forum-tab-scanner"
             onClick={() => setActiveForumView('ALL_MARKET_SCANNER')}
-            className={`px-2 py-0.5 font-extrabold text-[9.5px] border whitespace-nowrap shrink-0 ${
+            className={`px-2.5 py-1 rounded-lg font-medium text-[10.5px] border whitespace-nowrap shrink-0 transition-colors ${
               activeForumView === 'ALL_MARKET_SCANNER'
-                ? 'bg-[#00E676] text-black border-[#00E676]'
-                : 'bg-[#0D1422] text-[#CBD5E1] border-[#1E2B40] hover:text-white'
+                ? 'bg-[#0ECB81]/15 text-[#0ECB81] border-[#0ECB81]/40'
+                : 'bg-[#0D1118] text-[#848E9C] border-white/[0.07] hover:text-[#EAECEF]'
             }`}
           >
-            🌐 ALL-MARKET SCANNER ({totalMarketsCount} COINS)
+            Binance Scanner ({totalMarketsCount})
           </button>
           <button
             data-testid="forum-tab-accuracy-audit"
             onClick={() => setActiveForumView('POSITION_ACCURACY_AUDIT')}
-            className={`px-2 py-0.5 font-extrabold text-[9.5px] border whitespace-nowrap shrink-0 ${
+            className={`px-2.5 py-1 rounded-lg font-medium text-[10.5px] border whitespace-nowrap shrink-0 transition-colors ${
               activeForumView === 'POSITION_ACCURACY_AUDIT'
-                ? 'bg-[#D500F9] text-white border-[#D500F9]'
-                : 'bg-[#0D1422] text-[#CBD5E1] border-[#1E2B40] hover:text-white'
+                ? 'bg-[#60A5FA]/15 text-[#60A5FA] border-[#60A5FA]/40'
+                : 'bg-[#0D1118] text-[#848E9C] border-white/[0.07] hover:text-[#EAECEF]'
             }`}
           >
-            🎯 UJI AKURASI POSISI ({wfWinRatePct}% WIN)
+            Backtest ({wfWinRatePct}% Win)
           </button>
+          {activeForumView === 'CONSENSUS_4_AGENTS' && (
+            <button
+              type="button"
+              onClick={() => setShowVisuals((v) => !v)}
+              className="px-2 py-1 rounded-lg text-[10px] text-[#848E9C] hover:text-[#EAECEF] bg-[#0D1118] border border-white/[0.07] whitespace-nowrap shrink-0"
+              title="Sembunyikan/tampilkan visualisasi interaktif agar tampilan lebih minimalis"
+            >
+              {showVisuals ? 'Compact View' : 'Show Visuals'}
+            </button>
+          )}
         </div>
       </div>
 
       {/* 2. Executive Synthesis & Precision Execution Strip */}
-      <div className="p-2 bg-[#0A101B] border-l-4 border-l-[#00E5FF] border border-[#1B283E] flex flex-wrap items-center justify-between gap-2">
+      <div className="p-3 rounded-xl bg-[#0D1118] border border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
         <div className="flex-1 min-w-[240px]">
-          <div className="text-[10px] text-[#00E5FF] font-extrabold">
+          <div className="text-[11px] text-[#EAECEF] font-semibold">
             {consensus.executiveSummary}
           </div>
-          <div className="flex flex-wrap items-center gap-3 mt-1 text-[9.5px] font-mono text-[#CBD5E1]">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1.5 text-[10.5px] font-mono text-[#848E9C]">
             <span>
-              ENTRY MAKER: <strong className="text-white">${consensus.entryPrice.toLocaleString()}</strong>
+              Entry: <strong className="text-[#EAECEF]">${consensus.entryPrice.toLocaleString()}</strong>
             </span>
             <span>
-              SL STRUKTUR: <strong className="text-[#FF1744]">${consensus.stopLossPrice.toLocaleString()}</strong>
+              Stop-Loss: <strong className="text-[#F6465D]">${consensus.stopLossPrice.toLocaleString()}</strong>
             </span>
             <span>
-              BE+FEE LOCK: <strong className="text-[#00E676]">${consensus.breakevenLockPrice.toLocaleString()}</strong>
+              BE Lock: <strong className="text-[#0ECB81]">${consensus.breakevenLockPrice.toLocaleString()}</strong>
             </span>
             <span>
-              MIN TP1 (+50%) / UNCAPPED TP2 (∞):{' '}
-              <strong className="text-[#00E676]">
+              TP1 / Trail TP2:{' '}
+              <strong className="text-[#0ECB81]">
                 ${consensus.takeProfit1.toLocaleString()} / ${consensus.takeProfit2.toLocaleString()}
               </strong>
             </span>
             <span>
-              R:R: <strong className="text-[#FF9F1C]">1:{consensus.riskRewardRatio} (MAX TP ∞)</strong>
+              R:R <strong className="text-[#F0B90B]">1:{consensus.riskRewardRatio}</strong>
             </span>
           </div>
         </div>
@@ -174,12 +185,12 @@ export const MultiAgentForumPanel: React.FC<MultiAgentForumPanelProps> = ({
               activeMarket || {
                 symbol: consensus.symbol,
                 baseAsset: consensus.baseAsset,
-                quoteAsset: 'USDC',
+                quoteAsset: 'USDT',
                 hlCoin: consensus.baseAsset,
                 binanceSymbol: `${consensus.baseAsset.replace(/^k(?=[A-Z]{2,})/, '')}USDT`,
                 marketType: 'PERP',
-                primaryExchange: 'HYPERLIQUID',
-                supportedExchanges: ['HYPERLIQUID', 'BINANCE', 'BYBIT', 'OKX'],
+                primaryExchange: 'BINANCE',
+                supportedExchanges: ['BINANCE'],
                 price: consensus.entryPrice,
                 change24h: 0,
                 high24h: consensus.takeProfit2,
@@ -200,38 +211,39 @@ export const MultiAgentForumPanel: React.FC<MultiAgentForumPanelProps> = ({
               consensus.recommendedLeverage
             )
           }
-          className={`px-3 py-1.5 font-extrabold text-[10px] border shrink-0 ${
+          className={`px-3.5 py-2 rounded-lg font-semibold text-[11px] border shrink-0 transition-colors ${
             consensus.hasVeto
-              ? 'bg-[#1A1218] text-[#FF1744] border-[#FF1744]/50 cursor-not-allowed'
+              ? 'bg-[#161C27] text-[#F6465D] border-[#F6465D]/35 cursor-not-allowed'
               : consensus.recommendedSide === 'LONG'
-                ? 'bg-[#00E676] text-black border-[#00E676] hover:bg-[#26ff92]'
-                : 'bg-[#FF1744] text-white border-[#FF1744] hover:bg-[#ff4569]'
+                ? 'bg-[#0ECB81] text-[#07140E] border-[#0ECB81] hover:bg-[#22d992]'
+                : 'bg-[#F6465D] text-white border-[#F6465D] hover:bg-[#ff5c72]'
           }`}
         >
           {consensus.hasVeto
-            ? '🛡️ VETO RISIKO AKTIF'
-            : `⚡ PASANG ${consensus.recommendedSide} PRESISI (${consensus.recommendedLeverage}x)`}
+            ? 'Standby / Risk Veto'
+            : `Eksekusi ${consensus.recommendedSide} (${consensus.recommendedLeverage}x)`}
         </button>
       </div>
 
-      {/* 3A. VIEW 1: TWIN 3D ISOMETRIC VISUALIZERS (WAR-ROOM + VAULT COURIER) + 4 SPECIALIZED AGENTS + 8-POINT PRECISION CHECKLIST */}
+      {/* 3A. VIEW 1: INTERACTIVE VISUALIZERS (COLLAPSIBLE) + 4 SPECIALIZED AGENTS + 8-POINT PRECISION CHECKLIST */}
       {activeForumView === 'CONSENSUS_4_AGENTS' && (
-        <div className="space-y-2">
-          {/* Twin 2D / Semi-3D Isometric Visualizers: Left = 4-Agent War-Room, Right = Real-Time Dual-Vault Profit/Loss Courier */}
-          <div
-            className={
-              compactDeskMode
-                ? 'grid grid-cols-1 gap-2'
-                : 'ai-risk-visuals grid grid-cols-1 gap-3 items-start'
-            }
-          >
-            <AgentWarRoom3DViz
-              consensus={consensus}
-              selectedAgentId={selectedAgentId}
-              onSelectAgent={setSelectedAgentId}
-            />
-            <VaultSettlementCourier3DViz closedTrades={closedTrades} />
-          </div>
+        <div className="space-y-3">
+          {showVisuals && (
+            <div
+              className={
+                compactDeskMode
+                  ? 'grid grid-cols-1 gap-2'
+                  : 'ai-risk-visuals grid grid-cols-1 gap-3 items-start'
+              }
+            >
+              <AgentWarRoom3DViz
+                consensus={consensus}
+                selectedAgentId={selectedAgentId}
+                onSelectAgent={setSelectedAgentId}
+              />
+              <VaultSettlementCourier3DViz closedTrades={closedTrades} />
+            </div>
+          )}
 
           <div
             className={

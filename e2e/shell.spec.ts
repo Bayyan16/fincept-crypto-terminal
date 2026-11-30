@@ -71,7 +71,7 @@ test.describe('shell', () => {
     await expect(page.getByTestId('vault-realtime-trade-ledger')).toHaveCount(0);
 
     await page.getByTestId('top-tab-PORTFOLIO_PROFILE').click();
-    await expect(page.getByText(/TRADER PROFILE/).first()).toBeVisible();
+    await expect(page.getByText(/Binance Spot & Futures Account/i).first()).toBeVisible();
 
     await page.getByTestId('top-tab-TERMINAL_DESK').click();
     await expect(page.getByTestId('subtab-OVERVIEW')).toBeVisible();

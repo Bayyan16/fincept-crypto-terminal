@@ -14,11 +14,11 @@ html {
 }
 
 body {
-  background-color: #141419;
-  color: #e2e8f0;
+  background-color: #0b0e14;
+  color: #eaecef;
   font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  letter-spacing: -0.005em;
-  line-height: 1.42;
+  letter-spacing: -0.01em;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -109,17 +109,17 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
-/* ---------- Anti-LED Eye-Comfort Palette Harmonization ----------
-   Replaces pitch-black halation backgrounds and 100%-saturated neon LED
-   accents with studio-calibrated deep slate surfaces and gentle fintech
-   tones designed for multi-hour trading comfort. */
+/* ---------- Obsidian × Binance Institutional Gold Design System ----------
+   Ultra-clean minimalist dark surfaces (#0B0E14 -> #11161F -> #171D28),
+   hairline dividers, restrained Binance Gold (#F0B90B) focus, crisp Emerald
+   (#0ECB81) & Crimson (#F6465D) — simple at a glance, deeply capable inside. */
 .bg-\[\#050608\],
 .bg-\[\#06080C\],
 .bg-\[\#05080D\],
 .bg-\[\#050811\],
 .bg-\[\#04070E\],
 .bg-\[\#04070D\] {
-  background-color: #141419 !important;
+  background-color: #0b0e14 !important;
 }
 
 .bg-\[\#06090F\],
@@ -134,7 +134,7 @@ button:disabled {
 .bg-\[\#070C16\],
 .bg-\[\#070C17\],
 .bg-\[\#070D18\] {
-  background-color: #181820 !important;
+  background-color: #0e121a !important;
 }
 
 .bg-\[\#080B11\],
@@ -151,7 +151,7 @@ button:disabled {
 .bg-\[\#0A101E\],
 .bg-\[\#0A111E\],
 .bg-\[\#0A1120\] {
-  background-color: #1c1c25 !important;
+  background-color: #11161f !important;
 }
 
 .bg-\[\#0B0F17\],
@@ -166,10 +166,10 @@ button:disabled {
 .bg-\[\#0D131F\],
 .bg-\[\#0D1420\],
 .bg-\[\#0D1422\] {
-  background-color: #22222e !important;
+  background-color: #161c27 !important;
 }
 
-/* Soft calibrated borders (eliminates harsh boxy wireframe glare) */
+/* Crisp hairline borders */
 .border-\[\#1E2736\],
 .border-\[\#1E2B40\],
 .border-\[\#1E2B42\],
@@ -202,40 +202,40 @@ button:disabled {
 .border-\[\#121A28\],
 .border-\[\#182336\],
 .border-\[\#182338\] {
-  border-color: rgba(148, 163, 184, 0.16) !important;
+  border-color: rgba(255, 255, 255, 0.075) !important;
 }
 
-/* Calibrated eye-friendly accent text (replaces harsh 100%-neon LED glare) */
+/* Institutional typography & Binance Gold / Emerald / Crimson accents */
 .text-white,
 .text-\[\#F8FAFC\] {
-  color: #e6edf7 !important;
+  color: #eaecef !important;
 }
 
 .text-\[\#00E676\] {
-  color: #34d399 !important;
+  color: #0ecb81 !important;
 }
 
 .text-\[\#00E5FF\] {
-  color: #56b6f7 !important;
+  color: #60a5fa !important;
 }
 
 .text-\[\#FF1744\] {
-  color: #f87171 !important;
+  color: #f6465d !important;
 }
 
 .text-\[\#FF9F1C\] {
-  color: #b5a4ff !important;
+  color: #f0b90b !important;
 }
 
 .text-\[\#D500F9\],
 .text-\[\#EA80FC\] {
-  color: #b794f4 !important;
+  color: #a78bfa !important;
 }
 
-/* Calibrated solid accent badges & primary action buttons */
+/* Clean solid accent badges & primary buttons */
 .bg-\[\#00E676\] {
-  background-color: #10b981 !important;
-  color: #04130d !important;
+  background-color: #0ecb81 !important;
+  color: #07140e !important;
 }
 
 .bg-\[\#00E5FF\] {
@@ -244,76 +244,76 @@ button:disabled {
 }
 
 .bg-\[\#FF1744\] {
-  background-color: #dc4c5e !important;
+  background-color: #f6465d !important;
   color: #fff5f6 !important;
 }
 
 .bg-\[\#FF9F1C\] {
-  background-color: #b5a4ff !important;
-  color: #181224 !important;
+  background-color: #f0b90b !important;
+  color: #0b0e14 !important;
 }
 
 .bg-\[\#D500F9\] {
-  background-color: #8b5cf6 !important;
+  background-color: #7c3aed !important;
   color: #f8f5ff !important;
 }
 
-/* Calibrated subtle tinted accent borders (no harsh glowing outlines) */
+/* Subtle tinted accent borders */
 .border-\[\#00E676\] {
-  border-color: rgba(52, 211, 153, 0.42) !important;
+  border-color: rgba(14, 203, 129, 0.38) !important;
 }
 
 .border-\[\#00E5FF\] {
-  border-color: rgba(86, 182, 247, 0.42) !important;
+  border-color: rgba(96, 165, 250, 0.35) !important;
 }
 
 .border-\[\#FF1744\] {
-  border-color: rgba(248, 113, 113, 0.42) !important;
+  border-color: rgba(246, 70, 93, 0.42) !important;
 }
 
 .border-\[\#FF9F1C\] {
-  border-color: rgba(181, 164, 255, 0.42) !important;
+  border-color: rgba(240, 185, 11, 0.45) !important;
 }
 
 .border-\[\#D500F9\] {
-  border-color: rgba(183, 148, 244, 0.42) !important;
+  border-color: rgba(167, 139, 250, 0.38) !important;
 }
 
 .border-l-\[\#00E5FF\] {
-  border-left-color: #56b6f7 !important;
+  border-left-color: #60a5fa !important;
 }
 
 .border-l-\[\#00E676\] {
-  border-left-color: #34d399 !important;
+  border-left-color: #0ecb81 !important;
 }
 
 .border-l-\[\#FF9F1C\] {
-  border-left-color: #b5a4ff !important;
+  border-left-color: #f0b90b !important;
 }
 
 .border-l-\[\#D500F9\] {
   border-left-color: #a78bfa !important;
 }
 
-/* Subtle tinted translucent accent backgrounds */
+/* Translucent subtle pills */
 .bg-\[\#00E676\]\/15,
 .bg-\[\#00E676\]\/20 {
-  background-color: rgba(52, 211, 153, 0.12) !important;
+  background-color: rgba(14, 203, 129, 0.12) !important;
 }
 
 .bg-\[\#00E5FF\]\/15,
 .bg-\[\#00E5FF\]\/20 {
-  background-color: rgba(86, 182, 247, 0.12) !important;
+  background-color: rgba(96, 165, 250, 0.11) !important;
 }
 
 .bg-\[\#FF1744\]\/15,
 .bg-\[\#FF1744\]\/20 {
-  background-color: rgba(248, 113, 113, 0.12) !important;
+  background-color: rgba(246, 70, 93, 0.12) !important;
 }
 
 .bg-\[\#FF9F1C\]\/15,
 .bg-\[\#FF9F1C\]\/20 {
-  background-color: rgba(181, 164, 255, 0.12) !important;
+  background-color: rgba(240, 185, 11, 0.12) !important;
 }
 
 .bg-\[\#D500F9\]\/15 {
@@ -322,7 +322,7 @@ button:disabled {
 
 /* ---------- Keyboard focus (accessibility) ---------- */
 :focus-visible {
-  outline: 1.5px solid #56b6f7;
+  outline: 1.5px solid #f0b90b;
   outline-offset: 1px;
 }
 
@@ -330,8 +330,8 @@ input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
   outline: none;
-  border-color: #56b6f7 !important;
-  box-shadow: 0 0 0 2px rgba(86, 182, 247, 0.22);
+  border-color: #f0b90b !important;
+  box-shadow: 0 0 0 2px rgba(240, 185, 11, 0.18);
 }
 
 /* ---------- Scrollbars (WebKit + Firefox) ---------- */
@@ -341,7 +341,7 @@ textarea:focus-visible {
 }
 
 ::-webkit-scrollbar-track {
-  background: #141419;
+  background: #0b0e14;
 }
 
 ::-webkit-scrollbar-thumb {
@@ -579,14 +579,14 @@ textarea:focus-visible {
   }
 }
 
-/* Fincept workspace */
+/* Fincept Institutional Obsidian × Binance Gold Workspace */
 .workspace-shell {
-  --workspace-base: #141419;
-  --workspace-panel: #1c1c25;
-  --workspace-border: #30303c;
-  --workspace-accent: #b5a4ff;
+  --workspace-base: #0b0e14;
+  --workspace-panel: #11161f;
+  --workspace-border: rgba(255, 255, 255, 0.08);
+  --workspace-accent: #f0b90b;
   background: var(--workspace-base) !important;
-  color: #eeeef5;
+  color: #eaecef;
 }
 
 .workspace-sidebar {
@@ -594,7 +594,7 @@ textarea:focus-visible {
   align-items: center;
   gap: 12px;
   min-width: 0;
-  padding: 8px 12px;
+  padding: 10px 14px;
   background: var(--workspace-panel);
   border-bottom: 1px solid var(--workspace-border);
 }
@@ -604,13 +604,15 @@ textarea:focus-visible {
   align-items: center;
   gap: 8px;
   flex: none;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #eaecef;
 }
 
 .workspace-brand svg {
-  color: #80e5ad;
-  filter: drop-shadow(0 0 7px #80e5ad55);
+  color: #f0b90b;
+  filter: none;
 }
 
 .workspace-nav {
@@ -626,24 +628,26 @@ textarea:focus-visible {
   flex: none;
   align-items: center;
   gap: 9px;
-  min-height: 38px;
-  padding: 0 10px;
+  min-height: 36px;
+  padding: 0 11px;
   border: 1px solid transparent;
   border-radius: 9px;
-  color: #b5b5c6;
+  color: #848e9c;
   font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
 .workspace-nav button:hover {
-  background: #272733;
-  color: #fff;
+  background: rgba(255, 255, 255, 0.045);
+  color: #eaecef;
 }
 
 .workspace-nav button[aria-current='page'] {
-  background: #302745;
-  border-color: #473861;
-  color: #e8ddff;
+  background: rgba(240, 185, 11, 0.11);
+  border-color: rgba(240, 185, 11, 0.34);
+  color: #f0b90b;
+  font-weight: 600;
 }
 
 .workspace-market-count {
@@ -1228,9 +1232,9 @@ textarea:focus-visible {
 }
 
 .simple-workspace {
-  --workspace-base: #10171b;
-  --workspace-panel: #192328;
-  --workspace-border: #304048;
+  --workspace-base: #0b0e14;
+  --workspace-panel: #11161f;
+  --workspace-border: rgba(255, 255, 255, 0.08);
 }
 
 .simple-workspace .workspace-sidebar {
@@ -1238,7 +1242,7 @@ textarea:focus-visible {
   flex-direction: row;
   align-items: center;
   margin: 0;
-  padding: 9px 12px;
+  padding: 9px 16px;
   border-radius: 0;
   border: 0;
   border-bottom: 1px solid var(--workspace-border);
@@ -1257,9 +1261,9 @@ textarea:focus-visible {
 
 .simple-workspace .workspace-nav button[aria-current='page'],
 .simple-desk-actions button[aria-pressed='true'] {
-  background: #21443e;
-  border-color: #387467;
-  color: #d9fff4;
+  background: rgba(240, 185, 11, 0.12);
+  border-color: rgba(240, 185, 11, 0.36);
+  color: #f0b90b;
 }
 
 .simple-workspace .workspace-market-count,

@@ -181,87 +181,17 @@ const STORAGE_KEY = 'fincept_real_wallet_vault_v1';
 
 export const INITIAL_WALLET_CONNECTIONS: WalletConnectionState[] = [
   {
-    id: 'hyperliquid_agent',
-    name: 'Hyperliquid L1 Perp & Spot',
-    type: 'PERP_AGENT_KEY',
-    chainOrScope: 'Priority #1 • Hyperliquid L1 Native Clearinghouse + Autonomous Agent Key / EVM',
-    connected: true,
-    verifiedReal: false,
-    addressOrKeyId: 'HL-AGENT-0x9F2...E81C (Paper)',
-    balanceUsd: 86500.0,
-    latencyMs: 4,
-    autoSignEnabled: true,
-    activeChainId: 42161,
-    activeChainName: 'Hyperliquid L1 + Arbitrum',
-    credentials: { walletAddress: '', agentPrivateKey: '', useTestnet: false },
-  },
-  {
     id: 'binance_api',
-    name: 'Binance Futures & Spot',
+    name: 'Binance Spot & Futures API',
     type: 'CEX_API',
-    chainOrScope: 'Priority #2 • USDT-M Perpetual & Spot (HMAC-SHA256)',
+    chainOrScope: 'Single Dedicated Wallet • USDT-M Perpetual Futures & Spot (HMAC-SHA256)',
     connected: true,
     verifiedReal: false,
-    addressOrKeyId: 'API-KEY-BNC-PAPER (Ready for Real Key)',
-    balanceUsd: 64200.0,
-    latencyMs: 7,
+    addressOrKeyId: 'BINANCE-PAPER (Siap untuk API Key)',
+    balanceUsd: 10000.0,
+    latencyMs: 6,
     autoSignEnabled: true,
     credentials: { apiKey: '', apiSecret: '', useTestnet: false },
-  },
-  {
-    id: 'bybit_api',
-    name: 'Bybit V5 Unified Trading',
-    type: 'CEX_API',
-    chainOrScope: 'Priority #3 • Unified Margin USDT Perp & Spot (HMAC-SHA256)',
-    connected: true,
-    verifiedReal: false,
-    addressOrKeyId: 'API-KEY-BYB-PAPER (Ready for Real Key)',
-    balanceUsd: 31900.0,
-    latencyMs: 9,
-    autoSignEnabled: true,
-    credentials: { apiKey: '', apiSecret: '', useTestnet: false },
-  },
-  {
-    id: 'okx_api',
-    name: 'OKX V5 Multi-Asset Engine',
-    type: 'CEX_API',
-    chainOrScope: 'Priority #4 • USDT-SWAP & Spot Orderbook (HMAC-SHA256)',
-    connected: false,
-    verifiedReal: false,
-    addressOrKeyId: 'Not Connected',
-    balanceUsd: 0,
-    latencyMs: 0,
-    autoSignEnabled: false,
-    credentials: { apiKey: '', apiSecret: '', passphrase: '', useTestnet: false },
-  },
-  {
-    id: 'trust',
-    name: 'Trust Wallet / EVM Multi-Chain',
-    type: 'DEX_WALLET',
-    chainOrScope: 'Arbitrum • BNB Chain • Base • Ethereum • Hyperliquid EIP-712',
-    connected: true,
-    verifiedReal: false,
-    addressOrKeyId: '0x71C...9A4E (Paper Session)',
-    balanceUsd: 38420.0,
-    latencyMs: 14,
-    autoSignEnabled: true,
-    activeChainId: 42161,
-    activeChainName: 'Arbitrum One (L2)',
-    credentials: { walletAddress: '', useTestnet: false, preferredChainId: 42161 },
-  },
-  {
-    id: 'phantom',
-    name: 'Phantom Wallet (Solana)',
-    type: 'DEX_WALLET',
-    chainOrScope: 'Solana Mainnet • Jupiter V1 / Raydium CLMM',
-    connected: true,
-    verifiedReal: false,
-    addressOrKeyId: '7xQp...9mK2 (Paper Session)',
-    balanceUsd: 42850.0,
-    latencyMs: 11,
-    autoSignEnabled: true,
-    activeChainName: 'Solana Mainnet-Beta',
-    credentials: { walletAddress: '', useTestnet: false },
   },
 ];
 
@@ -270,8 +200,11 @@ export function loadSavedWallets(): WalletConnectionState[] {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return verifyAndUnsealLoadedWallets(INITIAL_WALLET_CONNECTIONS, INITIAL_WALLET_CONNECTIONS);
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length === INITIAL_WALLET_CONNECTIONS.length) {
-      return verifyAndUnsealLoadedWallets(parsed, INITIAL_WALLET_CONNECTIONS);
+    if (Array.isArray(parsed)) {
+      const binanceOnly = parsed.filter((w: any) => w && w.id === 'binance_api');
+      if (binanceOnly.length === 1) {
+        return verifyAndUnsealLoadedWallets(binanceOnly, INITIAL_WALLET_CONNECTIONS);
+      }
     }
   } catch {
     // Ignore storage errors
@@ -281,7 +214,10 @@ export function loadSavedWallets(): WalletConnectionState[] {
 
 export function saveWalletsToVault(wallets: WalletConnectionState[]): void {
   try {
-    const sealed = sealWalletVaultForStorage(wallets);
+    const binanceOnly = wallets.filter((w) => w.id === 'binance_api');
+    const sealed = sealWalletVaultForStorage(
+      binanceOnly.length > 0 ? binanceOnly : INITIAL_WALLET_CONNECTIONS
+    );
     localStorage.setItem(STORAGE_KEY, JSON.stringify(sealed));
   } catch {
     // Ignore
@@ -943,6 +879,7 @@ export async function executeRealOrderOnVenue(params: {
   stopPrice?: number;
   leverage?: number;
   makerOnly?: boolean;
+  allowMarketFallbackOnGtxReject?: boolean;
   marketType?: MarketType;
   venueMode?: 'FUTURES' | 'SPOT';
   baseTokenAddress?: string;
@@ -1148,6 +1085,7 @@ export async function executeRealOrderOnVenue(params: {
         stopPrice: params.stopPrice,
         leverage: params.leverage,
         makerOnly: params.makerOnly,
+        allowMarketFallbackOnGtxReject: params.allowMarketFallbackOnGtxReject,
         marketType: params.marketType,
         venueMode: params.venueMode,
         refMarkPrice: params.refMarkPrice,

@@ -145,6 +145,7 @@ export interface WhaleTransaction {
 export interface WhalePositionItem {
   coin: string;
   symbol: string;
+  binanceSymbol?: string;
   side: 'LONG' | 'SHORT';
   sizeCoins: number;
   positionValueUsd: number;
@@ -188,6 +189,7 @@ export interface AgentPosition {
   rlsOwnerScope?: string;
   rlsRowHash?: string;
   symbol: string;
+  binanceSymbol?: string;
   side: 'LONG' | 'SHORT';
   marketType: MarketType;
   exchange: ExchangeId;
@@ -234,6 +236,7 @@ export interface ClosedTradeLog {
   timestamp: string;
   closedDateKey?: string;
   symbol: string;
+  binanceSymbol?: string;
   side: 'LONG' | 'SHORT';
   exchange: ExchangeId;
   entryPrice: number;
@@ -491,6 +494,7 @@ export interface PreTradeChecklistItem {
 export interface PositionAccuracyAuditItem {
   positionId: string;
   symbol: string;
+  binanceSymbol?: string;
   side: 'LONG' | 'SHORT';
   exchange: ExchangeId;
   leverage: number;
@@ -517,6 +521,7 @@ export interface PositionAccuracyAuditItem {
 export interface WalkForwardTradeOutcome {
   id: string;
   symbol: string;
+  binanceSymbol?: string;
   side: 'LONG' | 'SHORT';
   entryBarLabel: string;
   exitBarLabel: string;

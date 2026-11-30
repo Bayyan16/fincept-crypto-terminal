@@ -223,17 +223,39 @@ export function scanAllMarketMultiAgentCandidates(
           ? 'SHORT'
           : 'WAIT';
 
-    // Agent 3: Real Whale Flow & Real L2 OBI (WAIT when no real whale flow or real OBI exists!)
+    // Agent 3: Real Binance Whale Flow + Real L2 OBI + Real Binance Kline Taker CVD (k[10] takerBuyQuoteVolume)
+    // Strictly votes WAIT on flat/zero-volume markets, while enabling ALL 780+ Binance pairs to be evaluated authentically!
+    let klineTakerDeltaUsd = 0;
+    let klineTakerImbalance = 0;
+    if (hasRealCandles && realCandles && realCandles.length >= 6) {
+      const lookback = 4;
+      const lastC = realCandles[realCandles.length - 1];
+      const baseC = realCandles[realCandles.length - 1 - lookback];
+      const recentVol = realCandles
+        .slice(-lookback)
+        .reduce((sum, c) => sum + Math.max(0, Number(c.volume || 0)), 0);
+      klineTakerDeltaUsd = Math.round((Number(lastC.cvd || 0) - Number(baseC.cvd || 0)));
+      klineTakerImbalance = recentVol > 0 ? klineTakerDeltaUsd / recentVol : 0;
+    }
+    const hasRealKlineTakerFlow =
+      Math.abs(klineTakerImbalance) >= 0.14 && Math.abs(klineTakerDeltaUsd) >= 25_000;
+    const effectiveFlowUsd =
+      Math.abs(m.whaleNetFlow1hUsd) >= 25_000
+        ? m.whaleNetFlow1hUsd
+        : hasRealKlineTakerFlow
+          ? klineTakerDeltaUsd
+          : 0;
     const hasRealFlowOrBook =
       Boolean(m.hasRealWhaleFlow) ||
       Boolean(m.hasRealOrderbook) ||
       Math.abs(m.whaleNetFlow1hUsd) >= 25_000 ||
-      Math.abs(m.obiScore) >= 0.12;
+      Math.abs(m.obiScore) >= 0.12 ||
+      hasRealKlineTakerFlow;
     const whaleSide: 'LONG' | 'SHORT' | 'WAIT' = !hasRealFlowOrBook
       ? 'WAIT'
-      : m.whaleNetFlow1hUsd > 0 && m.obiScore >= -0.05
+      : effectiveFlowUsd > 0 && m.obiScore >= -0.05
         ? 'LONG'
-        : m.whaleNetFlow1hUsd < 0 && m.obiScore <= 0.05
+        : effectiveFlowUsd < 0 && m.obiScore <= 0.05
           ? 'SHORT'
           : m.obiScore >= 0.15
             ? 'LONG'
@@ -242,7 +264,10 @@ export function scanAllMarketMultiAgentCandidates(
               : 'WAIT';
 
     const obiStrength = Math.min(40, Math.abs(m.obiScore) * 45);
-    const whaleStrength = Math.min(45, Math.abs(m.whaleNetFlow1hUsd) / 450_000);
+    const whaleStrength = Math.min(
+      45,
+      Math.max(Math.abs(effectiveFlowUsd) / 450_000, Math.abs(klineTakerImbalance) * 75)
+    );
     const whaleAlignment = hasRealFlowOrBook
       ? Math.round(Math.min(99, 55 + obiStrength * 0.5 + whaleStrength * 0.6))
       : 50;
@@ -662,17 +687,18 @@ export function evaluateActivePositionDeepIntelligence(
 
 export const INITIAL_AGENT_POSITIONS: AgentPosition[] = [
   {
-    id: 'pos-btc-hl',
+    id: 'pos-btc-bin',
     isRealMoney: false,
     executionEnv: 'PAPER_SANDBOX',
     symbol: 'BTC-PERP',
+    binanceSymbol: 'BTCUSDT',
     side: 'LONG',
     marketType: 'PERP',
-    exchange: 'HYPERLIQUID',
+    exchange: 'BINANCE',
     entryPrice: 73820.5,
     currentPrice: 73820.5,
-    sizeUsd: 45000,
-    leverage: 8,
+    sizeUsd: 4500,
+    leverage: 5,
     stopLossPrice: 73520.0,
     takeProfitPrice: 80500.0,
     breakevenLocked: false,
@@ -681,7 +707,7 @@ export const INITIAL_AGENT_POSITIONS: AgentPosition[] = [
     unrealizedPnlPct: 0,
     peakPnlPct: 0,
     openedAt: '20:54:12',
-    statusReason: '[PAPER DEMO] Syncing Live Price... | Protective SL Armed',
+    statusReason: '[PAPER DEMO] Syncing Live Binance Price... | Protective SL Armed',
     aiHoldDecision: 'RIDE_PROFIT_TRAIL',
     orderbookDefenseScore: 91,
     whaleConvictionScore: 94,
@@ -689,17 +715,18 @@ export const INITIAL_AGENT_POSITIONS: AgentPosition[] = [
     marketSentimentLabel: 'STRONG BULLISH ACCUMULATION',
   },
   {
-    id: 'pos-sol-hl',
+    id: 'pos-sol-bin',
     isRealMoney: false,
     executionEnv: 'PAPER_SANDBOX',
     symbol: 'SOL-PERP',
+    binanceSymbol: 'SOLUSDT',
     side: 'LONG',
     marketType: 'PERP',
-    exchange: 'HYPERLIQUID',
+    exchange: 'BINANCE',
     entryPrice: 148.65,
     currentPrice: 148.65,
-    sizeUsd: 25000,
-    leverage: 6,
+    sizeUsd: 2500,
+    leverage: 5,
     stopLossPrice: 148.0,
     takeProfitPrice: 162.0,
     breakevenLocked: false,
@@ -708,7 +735,7 @@ export const INITIAL_AGENT_POSITIONS: AgentPosition[] = [
     unrealizedPnlPct: 0,
     peakPnlPct: 0,
     openedAt: '21:02:44',
-    statusReason: '[PAPER DEMO] Syncing Live Price... | Protective SL Armed',
+    statusReason: '[PAPER DEMO] Syncing Live Binance Price... | Protective SL Armed',
     aiHoldDecision: 'RIDE_PROFIT_TRAIL',
     orderbookDefenseScore: 88,
     whaleConvictionScore: 92,
@@ -716,26 +743,27 @@ export const INITIAL_AGENT_POSITIONS: AgentPosition[] = [
     marketSentimentLabel: 'STRONG BULLISH ACCUMULATION',
   },
   {
-    id: 'pos-hype-hl',
+    id: 'pos-eth-bin',
     isRealMoney: false,
     executionEnv: 'PAPER_SANDBOX',
-    symbol: 'HYPE-USDC',
+    symbol: 'ETH-PERP',
+    binanceSymbol: 'ETHUSDT',
     side: 'LONG',
     marketType: 'PERP',
-    exchange: 'HYPERLIQUID',
-    entryPrice: 28.94,
-    currentPrice: 28.94,
-    sizeUsd: 18000,
+    exchange: 'BINANCE',
+    entryPrice: 2224.8,
+    currentPrice: 2224.8,
+    sizeUsd: 1800,
     leverage: 5,
-    stopLossPrice: 28.8,
-    takeProfitPrice: 32.5,
+    stopLossPrice: 2205.0,
+    takeProfitPrice: 2380.0,
     breakevenLocked: false,
     executionMode: 'POST_ONLY_MAKER',
     unrealizedPnlUsd: 0,
     unrealizedPnlPct: 0,
     peakPnlPct: 0,
     openedAt: '21:08:19',
-    statusReason: '[PAPER DEMO] Syncing Live Price... | Protective SL Armed',
+    statusReason: '[PAPER DEMO] Syncing Live Binance Price... | Protective SL Armed',
     aiHoldDecision: 'RIDE_PROFIT_TRAIL',
     orderbookDefenseScore: 85,
     whaleConvictionScore: 95,

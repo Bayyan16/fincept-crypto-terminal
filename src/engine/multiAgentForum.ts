@@ -922,26 +922,59 @@ export function runMultiAgentForumConsensus(
     timestamp: timeStr,
   };
 
-  // --- AGENT 3: INSTITUTIONAL WHALE WALLET TRACKER AGENT ---
-  // Strictly independent: NEVER copy taVoteDir when whale/L2 signals are neutral!
+  // --- AGENT 3: BINANCE ORDERFLOW & INSTITUTIONAL WHALE TRACKER AGENT ---
+  // Strictly independent: reads live Binance L2 OBI + Whale aggTrades + real Binance Kline Taker CVD (k[10]).
+  // NEVER copies taVoteDir when real orderflow/L2 signals are flat/neutral!
   const whale = computeWhaleWalletIntelSnapshot(pair, orderbook, whaleTxs, whalePositions);
+  let klineTakerDeltaUsd = 0;
+  let klineTakerImbalance = 0;
+  if (candles && candles.length >= 6) {
+    const lb = 4;
+    const lastC = candles[candles.length - 1];
+    const baseC = candles[candles.length - 1 - lb];
+    const recentVol = candles
+      .slice(-lb)
+      .reduce((sum, c) => sum + Math.max(0, Number(c.volume || 0)), 0);
+    klineTakerDeltaUsd = Math.round(Number(lastC.cvd || 0) - Number(baseC.cvd || 0));
+    klineTakerImbalance = recentVol > 0 ? klineTakerDeltaUsd / recentVol : 0;
+  }
+  const hasStrongKlineTaker =
+    orderbook.isLiveBook !== false &&
+    Math.abs(klineTakerImbalance) >= 0.14 &&
+    Math.abs(klineTakerDeltaUsd) >= 25_000;
+  const klineTakerVote: 'LONG' | 'SHORT' | 'WAIT' = !hasStrongKlineTaker
+    ? 'WAIT'
+    : klineTakerDeltaUsd > 0 && orderbook.obiPercent >= -12
+      ? 'LONG'
+      : klineTakerDeltaUsd < 0 && orderbook.obiPercent <= 12
+        ? 'SHORT'
+        : 'WAIT';
+
   const whaleVoteDir: 'LONG' | 'SHORT' | 'WAIT' =
     orderbook.isLiveBook === false && !pair.hasRealWhaleFlow && whale.hlpVaultSide === 'FLAT'
       ? 'WAIT'
-      : whale.recommendedSide;
+      : whale.recommendedSide !== 'WAIT'
+        ? whale.recommendedSide
+        : klineTakerVote;
+  const effectiveWhaleFlow1hUsd =
+    Math.abs(whale.netFlow1hUsd) >= 25_000 ? whale.netFlow1hUsd : klineTakerDeltaUsd;
+  const effectiveWhaleScore =
+    whaleVoteDir === 'WAIT'
+      ? Math.min(60, whale.whaleScore)
+      : Math.max(whale.whaleScore, hasStrongKlineTaker ? Math.min(94, 72 + Math.round(Math.abs(klineTakerImbalance) * 60)) : whale.whaleScore);
 
   const agent3Vote: SpecialistAgentVote = {
     agentId: 'WHALE_WALLET',
-    agentName: 'AGENT 3 • INSTITUTIONAL WHALE WALLET TRACKER',
-    badge: 'ON-CHAIN SMART MONEY',
-    specialty: 'Institutional Whale Wallets (Wintermute, Jump, HLP Vault) & L2 Orderbook Walls',
+    agentName: 'AGENT 3 • BINANCE ORDERFLOW & WHALE TRACKER',
+    badge: 'BINANCE SMART MONEY',
+    specialty: 'Binance USDT-M Taker CVD, Live Whale aggTrades & L2 Orderbook Walls',
     vote: whaleVoteDir,
-    score: whale.whaleScore,
-    credibilityOrAccuracyPct: Math.min(99, Math.max(86, whale.whaleScore)),
+    score: effectiveWhaleScore,
+    credibilityOrAccuracyPct: whaleVoteDir === 'WAIT' ? effectiveWhaleScore : Math.min(99, Math.max(82, effectiveWhaleScore)),
     headline: `${whale.institutionalBias.replace(/_/g, ' ')} (${
-      whale.netFlow1hUsd >= 0 ? '+' : '-'
-    }$${(Math.abs(whale.netFlow1hUsd) / 1e6).toFixed(2)}M 1H) via ${
-      whale.activeEntities[0] || 'Institutional Whale'
+      effectiveWhaleFlow1hUsd >= 0 ? '+' : '-'
+    }$${(Math.abs(effectiveWhaleFlow1hUsd) / 1e6).toFixed(2)}M Flow) via ${
+      whale.activeEntities[0] || 'Binance Taker Flow'
     }`,
     rationale: `Pelacakan dompet institusi menunjukkan aliran bersih ${
       whale.netFlow1hUsd >= 0 ? '+' : '-'

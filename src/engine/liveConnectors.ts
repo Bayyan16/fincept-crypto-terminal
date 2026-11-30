@@ -25,8 +25,8 @@ function createQuickMarket(
   volume24hUsd: number,
   openInterestUsd: number,
   whaleNetFlow1hUsd: number,
-  primaryExchange: ExchangeId = 'HYPERLIQUID',
-  chainNetwork = 'Hyperliquid L1 / Multi-Exchange'
+  primaryExchange: ExchangeId = 'BINANCE',
+  chainNetwork = 'Binance USDT-M Futures / Spot'
 ): MarketPair {
   const high24h = Number((price * (1 + Math.max(0.018, Math.abs(change24h) / 100))).toPrecision(5));
   const low24h = Number((price * (1 - Math.max(0.018, Math.abs(change24h) / 100))).toPrecision(5));
@@ -46,7 +46,7 @@ function createQuickMarket(
   return {
     symbol,
     baseAsset,
-    quoteAsset: 'USDC',
+    quoteAsset: 'USDT',
     hlCoin,
     binanceSymbol: `${baseAsset.replace(/^k(?=[A-Z]{2,})/, '')}USDT`,
     cmcRank,
@@ -55,7 +55,7 @@ function createQuickMarket(
     sector,
     marketType: 'PERP',
     primaryExchange,
-    supportedExchanges: ['HYPERLIQUID', 'BINANCE', 'BYBIT', 'OKX'],
+    supportedExchanges: ['BINANCE'],
     price,
     change24h,
     high24h,
@@ -566,6 +566,10 @@ export function mergeDynamicAllCryptoMarkets(
     return {
       ...m,
       sector,
+      primaryExchange: 'BINANCE' as ExchangeId,
+      quoteAsset: 'USDT',
+      binanceSymbol: hlData.binanceSymbol || m.binanceSymbol,
+      chainNetwork: hlData.venueSource === 'BINANCE_SPOT' ? 'Binance Spot' : 'Binance USDT-M Futures',
       price: hlData.price,
       change24h: hlData.change24h,
       high24h: hlData.high24h && hlData.high24h > 0 ? hlData.high24h : m.high24h,
@@ -623,16 +627,16 @@ export function mergeDynamicAllCryptoMarkets(
     dynamicDiscovered.push({
       symbol,
       baseAsset: cleanBase,
-      quoteAsset: 'USDC',
+      quoteAsset: 'USDT',
       hlCoin: rawCoin,
-      binanceSymbol: `${cleanBase}USDT`,
+      binanceSymbol: asset.binanceSymbol || `${cleanBase}USDT`,
       cmcRank: 39 + idx,
       marketCapUsd: Math.round(oi * 12),
-      chainNetwork: 'Hyperliquid L1 / Multi-Exchange Perp',
+      chainNetwork: 'Binance USDT-M Futures',
       sector,
       marketType: 'PERP',
-      primaryExchange: 'HYPERLIQUID',
-      supportedExchanges: ['HYPERLIQUID', 'BINANCE', 'BYBIT', 'OKX'],
+      primaryExchange: 'BINANCE',
+      supportedExchanges: ['BINANCE'],
       price: asset.price,
       change24h: change,
       high24h: asset.high24h || Number((asset.price * 1.025).toPrecision(5)),
@@ -1139,8 +1143,17 @@ export async function fetchLiveMultiExchangePrices(): Promise<{
 
 const API_BASE = (import.meta as any).env?.VITE_API_BASE_URL || '';
 
-export async function fetchBackendRealSnapshot(): Promise<{
+export async function fetchBackendRealSnapshot(useTestnet = false): Promise<{
   ok: boolean;
+  binanceSynced?: boolean;
+  dataSource?: string;
+  binanceTapeSummary?: {
+    buyVolUsd: number;
+    sellVolUsd: number;
+    netFlowUsd: number;
+    activePairsCount: number;
+    btcFundingRatePct: number;
+  };
   raydiumConnected?: boolean;
   jupiterConnected?: boolean;
   liveBlocks?: {
@@ -1156,6 +1169,7 @@ export async function fetchBackendRealSnapshot(): Promise<{
     string,
     {
       coin: string;
+      binanceSymbol?: string;
       price: number;
       change24h: number;
       high24h?: number;
@@ -1163,6 +1177,7 @@ export async function fetchBackendRealSnapshot(): Promise<{
       volume24hUsd: number;
       openInterestUsd: number;
       fundingRate: number;
+      venueSource?: string;
     }
   >;
   hlpVaultSummary?: HlpVaultSummary;
@@ -1176,12 +1191,15 @@ export async function fetchBackendRealSnapshot(): Promise<{
   verifiedMacroNews?: VerifiedNewsItem[];
 }> {
   try {
-    const res = await fetch(`${API_BASE}/api/live/snapshot`);
+    const res = await fetch(`${API_BASE}/api/live/snapshot?venue=binance&testnet=${useTestnet ? '1' : '0'}`);
     if (res.ok) {
       const data = await res.json();
-      if (data.hlConnected || data.dexScreenerConnected || data.raydiumConnected) {
+      if (data.binanceConnected || data.hlConnected || data.dexScreenerConnected || data.raydiumConnected) {
         return {
           ok: true,
+          binanceSynced: Boolean(data.binanceSynced),
+          dataSource: data.dataSource,
+          binanceTapeSummary: data.binanceTapeSummary,
           raydiumConnected: Boolean(data.raydiumConnected),
           jupiterConnected: Boolean(data.jupiterConnected),
           liveBlocks: data.liveBlocks,
@@ -1200,39 +1218,37 @@ export async function fetchBackendRealSnapshot(): Promise<{
       }
     }
   } catch {
-    // Fallback to Direct Browser-to-OnChain RPC below if hosted on static CDN
+    // Fallback to Direct Browser-to-Binance Futures public API if local proxy unavailable
   }
 
-  // Direct Browser-to-OnChain Mainnet Fallback (Hyperliquid L1 + DexScreener)
   try {
-    const hlRes = await fetch('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
-    });
-    if (hlRes.ok) {
-      const hlData = await hlRes.json();
-      if (Array.isArray(hlData) && hlData.length >= 2) {
-        const universe = hlData[0]?.universe || [];
-        const ctxs = hlData[1] || [];
+    const binFutBase = useTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+    const binRes = await fetch(`${binFutBase}/fapi/v1/ticker/24hr`);
+    if (binRes.ok) {
+      const rows = await binRes.json();
+      if (Array.isArray(rows) && rows.length > 0) {
         const hlAssets: Record<string, any> = {};
-        universe.forEach((u: any, idx: number) => {
-          const ctx = ctxs[idx];
-          if (u && ctx) {
-            const markPx = parseFloat(ctx.markPx || ctx.midPx || '0');
-            const prevPx = parseFloat(ctx.prevDayPx || String(markPx));
-            const change24h = prevPx > 0 ? ((markPx - prevPx) / prevPx) * 100 : 0;
-            hlAssets[u.name] = {
-              coin: u.name,
-              price: markPx,
-              change24h: Number(change24h.toFixed(2)),
-              volume24hUsd: Math.round(parseFloat(ctx.dayNtlVlm || '0')),
-              openInterestUsd: Math.round(parseFloat(ctx.openInterest || '0') * markPx),
-              fundingRate: Number((parseFloat(ctx.funding || '0') * 100).toFixed(4)),
-            };
-          }
-        });
-        return { ok: true, hlAssets };
+        for (const item of rows) {
+          if (!item?.symbol || !item.symbol.endsWith('USDT')) continue;
+          const rawSym = String(item.symbol);
+          const px = parseFloat(item.lastPrice || '0');
+          if (!(px > 0)) continue;
+          const is1000 = rawSym.startsWith('1000');
+          const coin = is1000 ? `k${rawSym.slice(4, -4)}` : rawSym.slice(0, -4);
+          const vol = Math.round(parseFloat(item.quoteVolume || '0'));
+          hlAssets[coin] = {
+            coin,
+            binanceSymbol: rawSym,
+            price: px,
+            change24h: Number(parseFloat(item.priceChangePercent || '0').toFixed(2)),
+            high24h: parseFloat(item.highPrice || '0'),
+            low24h: parseFloat(item.lowPrice || '0'),
+            volume24hUsd: vol,
+            openInterestUsd: Math.round(vol * 0.22),
+            fundingRate: 0.008,
+          };
+        }
+        return { ok: true, binanceSynced: true, hlAssets };
       }
     }
   } catch {
@@ -1251,7 +1267,7 @@ export async function fetchBackendRealOrderbook(
     const res = await fetch(
       `${API_BASE}/api/live/orderbook?hlCoin=${encodeURIComponent(hlCoin)}&binanceSymbol=${encodeURIComponent(
         binanceSymbol
-      )}&testnet=${useTestnet ? '1' : '0'}`
+      )}&testnet=${useTestnet ? '1' : '0'}&venue=binance`
     );
     if (res.ok) {
       const data = await res.json();
@@ -1385,7 +1401,7 @@ export async function fetchBackendRealCandles(
     | '1w'
     | '1M' = '15m',
   limit = 1200,
-  options?: { fullHistory?: boolean; refPrice?: number }
+  options?: { fullHistory?: boolean; refPrice?: number; useTestnet?: boolean }
 ): Promise<{
   ok: boolean;
   source?: string;
@@ -1402,6 +1418,7 @@ export async function fetchBackendRealCandles(
   const isMacroTf = interval === '1d' || interval === '3d' || interval === '1w' || interval === '1M';
   const wantFull = Boolean(options?.fullHistory || isMacroTf);
   const refPrice = options?.refPrice && options.refPrice > 0 ? options.refPrice : 0;
+  const useTestnet = Boolean(options?.useTestnet);
 
   try {
     const query = new URLSearchParams({
@@ -1409,6 +1426,7 @@ export async function fetchBackendRealCandles(
       binanceSymbol,
       interval,
       limit: String(wantFull ? 2500 : limit),
+      testnet: useTestnet ? '1' : '0',
       ...(wantFull ? { fullHistory: '1' } : {}),
       ...(refPrice > 0 ? { refPrice: String(refPrice) } : {}),
     });
