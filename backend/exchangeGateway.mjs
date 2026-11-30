@@ -334,6 +334,75 @@ async function resolveDohIpForHost(hostname) {
   return null;
 }
 
+const BINANCE_RATE_LIMIT_HOSTS = new Set([
+  'fapi.binance.com',
+  'api.binance.com',
+  'testnet.binancefuture.com',
+  'demo-api.binance.com',
+  'testnet.binance.vision',
+]);
+const binanceRateLimitUntilByHost = new Map();
+const binanceUsedWeightByHost = new Map();
+
+export function resetBinanceRateLimitForTest() {
+  binanceRateLimitUntilByHost.clear();
+  binanceUsedWeightByHost.clear();
+}
+
+function formatRateLimitMessage(hostname, untilMs, rawMsg = '') {
+  const remainSec = Math.max(1, Math.ceil((untilMs - Date.now()) / 1000));
+  const remainMin = Math.ceil(remainSec / 60);
+  const untilTimeStr = new Date(untilMs).toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  return `Binance (${hostname}) sementara membatasi IP hingga ${untilTimeStr} (sisa ~${remainMin} menit). Polling otomatis sudah dijeda agar ban tidak diperpanjang — tunggu hingga selesai atau ganti koneksi/hotspot agar IP publik berubah.${rawMsg ? ` [${rawMsg}]` : ''}`;
+}
+
+function recordBinanceRateLimit(hostname, status, headers, data) {
+  if (!hostname || !BINANCE_RATE_LIMIT_HOSTS.has(hostname)) return;
+  const getHeader = (name) => {
+    if (!headers) return null;
+    if (typeof headers.get === 'function') return headers.get(name);
+    return headers[name] ?? headers[name.toLowerCase()] ?? null;
+  };
+  const used1mRaw = getHeader('x-mbx-used-weight-1m');
+  const used1m = used1mRaw !== null ? Number(used1mRaw) : NaN;
+  if (Number.isFinite(used1m) && used1m >= 0) {
+    binanceUsedWeightByHost.set(hostname, { used: used1m, ts: Date.now() });
+    // Soft proactive throttle well below Binance's 2400/min cap so we NEVER hit 429 or 418!
+    if (used1m >= 1500 && status >= 200 && status < 300) {
+      const softUntil = Date.now() + 25_000;
+      const cur = binanceRateLimitUntilByHost.get(hostname) || 0;
+      if (softUntil > cur) binanceRateLimitUntilByHost.set(hostname, softUntil);
+    }
+  }
+  const msgStr = typeof data === 'string' ? data : String(data?.msg || '');
+  const isRateLimited =
+    status === 418 ||
+    status === 429 ||
+    data?.code === -1003 ||
+    /way too many requests|banned until/i.test(msgStr);
+  if (isRateLimited) {
+    const bannedMatch = msgStr.match(/banned until\s+(\d{10,15})/i);
+    const retryAfterSec = Number(getHeader('retry-after') || 0);
+    let untilMs = Date.now() + 120_000;
+    if (bannedMatch) {
+      const parsed = Number(bannedMatch[1]);
+      if (Number.isFinite(parsed) && parsed > Date.now()) {
+        untilMs = parsed + 2000;
+      }
+    } else if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+      untilMs = Date.now() + retryAfterSec * 1000 + 2000;
+    }
+    const prevUntil = binanceRateLimitUntilByHost.get(hostname) || 0;
+    if (untilMs > prevUntil) {
+      binanceRateLimitUntilByHost.set(hostname, untilMs);
+    }
+  }
+}
+
 async function fetchViaDohHttps(urlStr, options = {}, timeoutMs = 4500) {
   const urlObj = new URL(urlStr);
   const ip = await resolveDohIpForHost(urlObj.hostname);
@@ -373,11 +442,14 @@ async function fetchViaDohHttps(urlStr, options = {}, timeoutMs = 4500) {
           const text = Buffer.concat(chunks).toString('utf8');
           const status = res.statusCode || 0;
           const ok = status >= 200 && status < 300;
+          let parsedData = text;
           try {
-            resolve({ ok, status, data: JSON.parse(text), transport: 'DoH_TLS' });
+            parsedData = JSON.parse(text);
           } catch {
-            resolve({ ok, status, data: text, transport: 'DoH_TLS' });
+            // keep text
           }
+          recordBinanceRateLimit(urlObj.hostname, status, res.headers, parsedData);
+          resolve({ ok, status, data: parsedData, transport: 'DoH_TLS' });
         });
       }
     );
@@ -402,6 +474,27 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 3400, bypassC
   } catch {
     hostname = '';
   }
+
+  // Strict Binance 418/429 Rate-Limit Guard:
+  // NEVER hammer a Binance host that is currently banned/rate-limited (doing so extends a 418 ban!).
+  if (hostname && BINANCE_RATE_LIMIT_HOSTS.has(hostname)) {
+    const rateLimitedUntil = binanceRateLimitUntilByHost.get(hostname) || 0;
+    if (Date.now() < rateLimitedUntil) {
+      const isSignedPrivate = Boolean(options?.headers?.['X-MBX-APIKEY'] || String(url).includes('signature='));
+      const isLongBan = rateLimitedUntil - Date.now() > 30_000;
+      // Block ALL public requests during any cooldown/ban, AND block even private calls during a confirmed 418 ban
+      if (!isSignedPrivate || isLongBan) {
+        return {
+          ok: false,
+          status: 418,
+          rateLimited: true,
+          retryUntilMs: rateLimitedUntil,
+          error: formatRateLimitMessage(hostname, rateLimitedUntil),
+        };
+      }
+    }
+  }
+
   if (!bypassCooldown && hostname && THROTTLE_GUARDED_HOSTS.has(hostname)) {
     const blockedUntil = hostCooldownUntil.get(hostname) || 0;
     if (Date.now() < blockedUntil) {
@@ -423,11 +516,14 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 3400, bypassC
     const res = await fetch(url, { ...options, signal: controller.signal });
     clearTimeout(timer);
     const text = await res.text();
+    let parsedData = text;
     try {
-      return { ok: res.ok, status: res.status, data: JSON.parse(text) };
+      parsedData = JSON.parse(text);
     } catch {
-      return { ok: res.ok, status: res.status, data: text };
+      // keep raw text
     }
+    recordBinanceRateLimit(hostname, res.status, res.headers, parsedData);
+    return { ok: res.ok, status: res.status, data: parsedData };
   } catch (err) {
     clearTimeout(timer);
     // Automatic DNS-over-HTTPS (DoH) fallback when local ISP blocks/poisons Binance, Bybit, or OKX DNS
@@ -818,7 +914,8 @@ export async function getRealCandles(
 
   const cacheKey = `${hlCoin}:${chain}:${poolAddress}:${safeInterval}:${wantFullHistory ? 'FULL' : limit}:${isTestnet ? 'T' : 'M'}`;
   const cachedEntry = cachedCandlesMap.get(cacheKey);
-  const cacheTtlMs = wantFullHistory ? 25_000 : 3500;
+  // Respect Binance REST weight budget: cache standard klines for 25s (latest close syncs live from snapshot!)
+  const cacheTtlMs = wantFullHistory ? 60_000 : safeInterval === '1m' ? 10_000 : 25_000;
   if (cachedEntry && Date.now() - cachedEntry.ts < cacheTtlMs) {
     if (liveRefPrice > 0 && cachedEntry.data?.candles?.length > 0) {
       const liveChecked = reconcileAndValidateCandles(
@@ -925,7 +1022,8 @@ export async function getRealCandles(
   };
   const stepMs = intervalMsMap[safeInterval] || 15 * 60_000;
   const endTime = Date.now();
-  const effectiveLimit = wantFullHistory ? 5000 : Math.min(2500, Math.max(600, limit));
+  // Respect requested small limits (e.g. limit=64 => 1 Binance weight instead of forcing 600 => 5 weight!)
+  const effectiveLimit = wantFullHistory ? 1000 : Math.min(1000, Math.max(48, limit));
   const startTime = wantFullHistory
     ? Date.UTC(2015, 0, 1)
     : endTime - stepMs * (effectiveLimit + 10);
@@ -974,7 +1072,7 @@ export async function getRealCandles(
     )}&interval=${encodeURIComponent(safeInterval)}&limit=${binLimit}`,
     {},
     3000,
-    true
+    false
   );
 
   if (binRes.ok && Array.isArray(binRes.data) && binRes.data.length > 5) {
@@ -991,7 +1089,7 @@ export async function getRealCandles(
     )}&interval=${encodeURIComponent(safeInterval)}&limit=${binLimit}`,
     {},
     3000,
-    true
+    false
   );
 
   if (binSpotRes.ok && Array.isArray(binSpotRes.data) && binSpotRes.data.length > 5) {
@@ -1180,8 +1278,9 @@ let dynamicBinanceWhaleSymbols = [...BINANCE_CORE_WHALE_SYMBOLS];
 export async function getBinanceSynchronizedSnapshot(useTestnet = false) {
   const isTestnet = Boolean(useTestnet);
   const now = Date.now();
+  // Low-weight cache TTL (15s => max 4 snapshots/min, well under 10% of Binance's 2400 weight/min cap)
   if (isTestnet) {
-    if (cachedBinanceTestnetSnapshot && now - lastBinanceTestnetSnapMs < 3500) {
+    if (cachedBinanceTestnetSnapshot && now - lastBinanceTestnetSnapMs < 15_000) {
       return cachedBinanceTestnetSnapshot;
     }
     if (inFlightBinanceTestnetPromise) return inFlightBinanceTestnetPromise;
@@ -1190,7 +1289,7 @@ export async function getBinanceSynchronizedSnapshot(useTestnet = false) {
     });
     return inFlightBinanceTestnetPromise;
   }
-  if (cachedBinanceMainnetSnapshot && now - lastBinanceMainnetSnapMs < 3500) {
+  if (cachedBinanceMainnetSnapshot && now - lastBinanceMainnetSnapMs < 15_000) {
     return cachedBinanceMainnetSnapshot;
   }
   if (inFlightBinanceMainnetPromise) return inFlightBinanceMainnetPromise;
@@ -1200,46 +1299,54 @@ export async function getBinanceSynchronizedSnapshot(useTestnet = false) {
   return inFlightBinanceMainnetPromise;
 }
 
+const cachedBinanceSubFeed = {
+  fut24hM: { ts: 0, data: null },
+  fut24hT: { ts: 0, data: null },
+  premM: { ts: 0, data: null },
+  premT: { ts: 0, data: null },
+  spot24hM: { ts: 0, data: null },
+  spot24hT: { ts: 0, data: null },
+};
+
 async function computeBinanceSynchronizedSnapshot(useTestnet = false) {
   const now = Date.now();
   const isTestnet = Boolean(useTestnet);
   const binFutBase = isTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
   const binSpotBase = isTestnet ? 'https://demo-api.binance.com' : 'https://api.binance.com';
+  const suf = isTestnet ? 'T' : 'M';
 
-  const rotatedSymbols = [];
+  // Rotate only 1 symbol per snapshot using lightweight /fapi/v1/trades (5 weight instead of 4x20 = 80 weight!)
   const activeWhaleUniverse =
     dynamicBinanceWhaleSymbols.length > 0 ? dynamicBinanceWhaleSymbols : BINANCE_CORE_WHALE_SYMBOLS;
-  for (let i = 0; i < 4; i++) {
-    rotatedSymbols.push(
-      activeWhaleUniverse[(binanceTradeRotationIdx + i) % activeWhaleUniverse.length]
-    );
-  }
-  binanceTradeRotationIdx = (binanceTradeRotationIdx + 4) % activeWhaleUniverse.length;
+  const rotatedSym = activeWhaleUniverse[binanceTradeRotationIdx % activeWhaleUniverse.length];
+  binanceTradeRotationIdx = (binanceTradeRotationIdx + 1) % activeWhaleUniverse.length;
+
+  const fut24hSlot = cachedBinanceSubFeed[`fut24h${suf}`];
+  const premSlot = cachedBinanceSubFeed[`prem${suf}`];
+  const spot24hSlot = cachedBinanceSubFeed[`spot24h${suf}`];
 
   const [
     fut24hRes,
     premIdxRes,
     spot24hRes,
-    aggTradesResults,
-    oiResults,
+    tradeRes,
+    oiRes,
     bscBlockRes,
   ] = await Promise.all([
-    fetchJsonWithTimeout(`${binFutBase}/fapi/v1/ticker/24hr`, {}, 3200, true),
-    fetchJsonWithTimeout(`${binFutBase}/fapi/v1/premiumIndex`, {}, 3000, true),
-    fetchJsonWithTimeout(`${binSpotBase}/api/v3/ticker/24hr`, {}, 3200, true),
-    Promise.all(
-      rotatedSymbols.map((sym) =>
-        fetchJsonWithTimeout(`${binFutBase}/fapi/v1/aggTrades?symbol=${sym}&limit=35`, {}, 2500, true).then(
-          (res) => ({ sym, res })
-        )
-      )
+    fut24hSlot.data && now - fut24hSlot.ts < 25_000
+      ? Promise.resolve({ ok: true, data: fut24hSlot.data })
+      : fetchJsonWithTimeout(`${binFutBase}/fapi/v1/ticker/24hr`, {}, 3200, false),
+    premSlot.data && now - premSlot.ts < 20_000
+      ? Promise.resolve({ ok: true, data: premSlot.data })
+      : fetchJsonWithTimeout(`${binFutBase}/fapi/v1/premiumIndex`, {}, 3000, false),
+    spot24hSlot.data && now - spot24hSlot.ts < 90_000
+      ? Promise.resolve({ ok: true, data: spot24hSlot.data })
+      : fetchJsonWithTimeout(`${binSpotBase}/api/v3/ticker/24hr`, {}, 3200, false),
+    fetchJsonWithTimeout(`${binFutBase}/fapi/v1/trades?symbol=${rotatedSym}&limit=25`, {}, 2500, false).then(
+      (res) => ({ sym: rotatedSym, res })
     ),
-    Promise.all(
-      rotatedSymbols.map((sym) =>
-        fetchJsonWithTimeout(`${binFutBase}/fapi/v1/openInterest?symbol=${sym}`, {}, 2200, true).then(
-          (res) => ({ sym, res })
-        )
-      )
+    fetchJsonWithTimeout(`${binFutBase}/fapi/v1/openInterest?symbol=${rotatedSym}`, {}, 2200, false).then(
+      (res) => ({ sym: rotatedSym, res })
     ),
     fetchEvmLatestBlock([
       'https://bsc-rpc.publicnode.com',
@@ -1247,6 +1354,22 @@ async function computeBinanceSynchronizedSnapshot(useTestnet = false) {
       'https://bsc-dataseed.binance.org',
     ]),
   ]);
+
+  if (fut24hRes.ok && Array.isArray(fut24hRes.data)) {
+    fut24hSlot.data = fut24hRes.data;
+    fut24hSlot.ts = now;
+  }
+  if (premIdxRes.ok && Array.isArray(premIdxRes.data)) {
+    premSlot.data = premIdxRes.data;
+    premSlot.ts = now;
+  }
+  if (spot24hRes.ok && Array.isArray(spot24hRes.data)) {
+    spot24hSlot.data = spot24hRes.data;
+    spot24hSlot.ts = now;
+  }
+
+  const aggTradesResults = [tradeRes];
+  const oiResults = [oiRes];
 
   // 1. Index Binance Premium Index (Authoritative Mark Price + Real-Time Funding Rate)
   const premMap = {};
@@ -1395,11 +1518,12 @@ async function computeBinanceSynchronizedSnapshot(useTestnet = false) {
     const baseCoin = sym.replace(/^1000/, '').replace(/USDT$/, '');
     const scored = trades
       .map((tr) => {
-        const px = parseFloat(tr.p || '0');
-        const qty = parseFloat(tr.q || '0');
+        const px = parseFloat(tr.price ?? tr.p ?? '0');
+        const qty = parseFloat(tr.qty ?? tr.q ?? '0');
         const usd = Math.round(px * qty);
-        // Binance aggTrades: m === true means buyer is maker => aggressive TAKER SELL (BEARISH); m === false => TAKER BUY (BULLISH)
-        const isBuy = tr.m === false;
+        // Binance trades/aggTrades: isBuyerMaker/m === true => aggressive TAKER SELL (BEARISH); false => TAKER BUY (BULLISH)
+        const isBuy =
+          typeof tr.isBuyerMaker === 'boolean' ? tr.isBuyerMaker === false : tr.m === false;
         return { tr, px, qty, usd, isBuy };
       })
       .filter((x) => x.px > 0 && x.qty > 0 && x.usd >= 1000)
@@ -1409,8 +1533,8 @@ async function computeBinanceSynchronizedSnapshot(useTestnet = false) {
     for (const item of scored) {
       if (item.isBuy) binBuyVolUsd += item.usd;
       else binSellVolUsd += item.usd;
-      const tMs = Number(item.tr.T) || now;
-      const aggId = String(item.tr.a || tMs);
+      const tMs = Number(item.tr.time ?? item.tr.T) || now;
+      const aggId = String(item.tr.id ?? item.tr.a ?? tMs);
       realOnChainTrades.push({
         id: `bin-agg-${sym}-${aggId}`,
         timestamp: formatHMS(tMs),
@@ -2635,7 +2759,7 @@ export async function getRealAggregatedOrderbook(hlCoin = 'BTC', binanceSymbol =
 
   const cacheKey = `${resolvedHlCoin}:${isTestnet ? 'T' : 'M'}${binanceOnly ? ':BIN' : ''}`;
   const cachedBookEntry = cachedBookMap.get(cacheKey);
-  if (cachedBookEntry && Date.now() - cachedBookEntry.ts < 2000) {
+  if (cachedBookEntry && Date.now() - cachedBookEntry.ts < 6000) {
     return cachedBookEntry.data;
   }
 
@@ -2646,16 +2770,16 @@ export async function getRealAggregatedOrderbook(hlCoin = 'BTC', binanceSymbol =
     ? 'https://demo-api.binance.com'
     : 'https://api.binance.com';
 
-  // End-to-End 100% Binance-Native L2 Orderbook (zero cross-exchange drift)
+  // End-to-End 100% Binance-Native L2 Orderbook (zero cross-exchange drift; limit=20 => only 2 REST weight!)
   if (binanceOnly) {
     let rawBids = [];
     let rawAsks = [];
     let venueMode = 'FUTURES';
     const futRes = await fetchJsonWithTimeout(
-      `${binFuturesBase}/fapi/v1/depth?symbol=${encodeURIComponent(resolvedBinSymbol)}&limit=50`,
+      `${binFuturesBase}/fapi/v1/depth?symbol=${encodeURIComponent(resolvedBinSymbol)}&limit=20`,
       {},
       2600,
-      true
+      false
     );
     if (futRes.ok && Array.isArray(futRes.data?.bids) && Array.isArray(futRes.data?.asks) && futRes.data.bids.length > 0) {
       rawBids = futRes.data.bids;
@@ -2664,10 +2788,10 @@ export async function getRealAggregatedOrderbook(hlCoin = 'BTC', binanceSymbol =
       venueMode = 'SPOT';
       const spotSym = `${cleanBookBase}USDT`;
       const spotRes = await fetchJsonWithTimeout(
-        `${binSpotBase}/api/v3/depth?symbol=${encodeURIComponent(spotSym)}&limit=50`,
+        `${binSpotBase}/api/v3/depth?symbol=${encodeURIComponent(spotSym)}&limit=20`,
         {},
         2600,
-        true
+        false
       );
       if (spotRes.ok && Array.isArray(spotRes.data?.bids) && Array.isArray(spotRes.data?.asks)) {
         rawBids = spotRes.data.bids;
@@ -6564,6 +6688,16 @@ export async function handleGatewayApiRoute(pathname, searchParams, method, read
       const sPing = sPingPrimary.ok ? sPingPrimary : sPingLegacy;
       const latencyMs = Date.now() - t0;
       const ok = Boolean(fPing.ok || sPing.ok);
+      const fLabel = fPing.ok
+        ? 'ONLINE'
+        : fPing.rateLimited || fPing.status === 418 || fPing.status === 429
+          ? `RATE-LIMITED (${Math.max(1, Math.ceil(((fPing.retryUntilMs || Date.now() + 60_000) - Date.now()) / 60_000))} mnt)`
+          : 'OFFLINE';
+      const sLabel = sPing.ok
+        ? 'ONLINE'
+        : sPing.rateLimited || sPing.status === 418 || sPing.status === 429
+          ? 'RATE-LIMITED'
+          : 'OFFLINE';
       return {
         status: 200,
         payload: {
@@ -6581,9 +6715,9 @@ export async function handleGatewayApiRoute(pathname, searchParams, method, read
                 fPing.transport === 'DoH_TLS' || sPing.transport === 'DoH_TLS'
                   ? 'DNS-over-HTTPS (Bypass Blokir ISP)'
                   : 'Direct TLS'
-              } • Futures: ${fPing.ok ? 'ONLINE' : 'OFFLINE'} | Spot: ${
-                sPing.ok ? 'ONLINE' : 'OFFLINE'
-              } (${latencyMs}ms)${publicIp ? ` • IP Whitelist: ${publicIp}` : ''}.`
+              } • Futures: ${fLabel} | Spot: ${sLabel} (${latencyMs}ms)${
+                publicIp ? ` • IP Whitelist: ${publicIp}` : ''
+              }.${fPing.rateLimited ? ' (Polling Futures dijeda otomatis agar cooldown cepat selesai)' : ''}`
             : `Gagal menjangkau server Binance: ${fPing.error || sPing.error || 'Timeout'}`,
         },
       };

@@ -18,6 +18,7 @@ import {
   executeRealExchangeOrder,
   getBinanceSynchronizedSnapshot,
   getRealAggregatedOrderbook,
+  resetBinanceRateLimitForTest,
   verifyAndFetchAccountBalance,
 } from '../backend/exchangeGateway.mjs';
 import { resetRlsRateLimitersForTest } from '../backend/rlsSecurityGuard.mjs';
@@ -523,10 +524,10 @@ test('End-to-End Binance-Only Sync: binanceOnly L2 orderbook and Binance snapsho
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (u.includes('fapi.binance.com/fapi/v1/aggTrades')) {
+      if (u.includes('fapi.binance.com/fapi/v1/aggTrades') || u.includes('fapi.binance.com/fapi/v1/trades')) {
         return new Response(
           JSON.stringify([
-            { a: 9912345, p: '148.52', q: '450', T: Date.now(), m: false },
+            { id: 9912345, price: '148.52', qty: '450', time: Date.now(), isBuyerMaker: false },
           ]),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -691,5 +692,48 @@ test('Autonomous Binance Execution: recovers cleanly from -5022 Post-Only GTX re
     assert.equal(autoFill.executedQty, 1120);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test('Binance 418/429 Rate-Limit Guard immediately halts further requests to banned host and prevents extending ban', async () => {
+  resetBinanceRateLimitForTest();
+  const origFetch = globalThis.fetch;
+  let fapiCalls = 0;
+
+  try {
+    const bannedUntil = Date.now() + 600_000;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('fapi.binance.com')) {
+        fapiCalls++;
+        return new Response(
+          JSON.stringify({
+            code: -1003,
+            msg: `Way too many requests; IP(140.213.190.156) banned until ${bannedUntil}. Please use the websocket for live updates to avoid bans.`,
+          }),
+          { status: 418, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('api.binance.com')) {
+        return new Response(JSON.stringify({ bids: [['100', '1']], asks: [['101', '1']] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    // First call triggers 418 from fapi.binance.com -> records ban timestamp & falls back cleanly to Spot
+    const book1 = await getRealAggregatedOrderbook('UNI', 'UNIUSDT', false, { binanceOnly: true });
+    assert.equal(book1.ok, true);
+    assert.equal(fapiCalls, 1);
+
+    // Second call for a different symbol MUST NOT hit fapi.binance.com while 418 ban is active!
+    const book2 = await getRealAggregatedOrderbook('LINK', 'LINKUSDT', false, { binanceOnly: true });
+    assert.equal(book2.ok, true);
+    assert.equal(fapiCalls, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetBinanceRateLimitForTest();
   }
 });

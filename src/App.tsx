@@ -786,15 +786,15 @@ export function App({
     };
 
     loadRealCandles(true);
-    const interval = setInterval(() => loadRealCandles(false), isMacroTf ? 15_000 : 5000);
+    const interval = setInterval(() => loadRealCandles(false), isMacroTf ? 45_000 : 20_000);
     return () => {
       mounted = false;
       clearInterval(interval);
     };
   }, [activePair.symbol, activePair.hlCoin, activePair.binanceSymbol, chartTimeframe, candleKey, executionEnv]);
 
-  // 1B. Dynamic All-Market Binance OHLCV Candle Rotation Scanner (Rotates across Top 80+ liquid Binance pairs!)
-  // Ensures the Autonomous Agent can analyze and enter ANY liquid Binance USDT-M market — not just 15 hardcoded coins.
+  // 1B. Dynamic All-Market Binance OHLCV Candle Rotation Scanner (Low-Weight: 8 symbols x limit=64 = 8 weight / 35s!)
+  // Ensures the Autonomous Agent can analyze and enter ANY liquid Binance USDT-M market without ever hitting Binance 429/418!
   const scannerCohortIdxRef = useRef<number>(0);
   useEffect(() => {
     let mounted = true;
@@ -817,13 +817,13 @@ export function App({
           .slice(0, 80);
 
         const coreSyms = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'BNBUSDT', 'DOGEUSDT', 'SUIUSDT', 'ADAUSDT'];
-        const cohortSize = 12;
+        const cohortSize = 6;
         const startIdx = (scannerCohortIdxRef.current * cohortSize) % Math.max(1, liveLiquidMarkets.length);
         scannerCohortIdxRef.current += 1;
         const rotatingBatch = liveLiquidMarkets
           .slice(startIdx, startIdx + cohortSize)
           .map((m) => m.binanceSymbol.toUpperCase());
-        const batchSymbols = Array.from(new Set([...coreSyms.slice(0, 6), ...rotatingBatch])).slice(0, 18);
+        const batchSymbols = Array.from(new Set([...coreSyms.slice(0, 2), ...rotatingBatch])).slice(0, 8);
 
         const res = await fetch(
           `/api/live/batch-candles?symbols=${encodeURIComponent(batchSymbols.join(','))}&interval=15m&limit=64&testnet=${isTestnetFeed ? '1' : '0'}`
@@ -879,7 +879,7 @@ export function App({
     };
 
     syncBatchScannerCandles();
-    const timer = setInterval(syncBatchScannerCandles, 12_000);
+    const timer = setInterval(syncBatchScannerCandles, 35_000);
     return () => {
       mounted = false;
       clearInterval(timer);
@@ -1092,7 +1092,7 @@ export function App({
     };
 
     syncRealBackend();
-    const interval = setInterval(syncRealBackend, 2500);
+    const interval = setInterval(syncRealBackend, 6000);
     return () => {
       mounted = false;
       clearInterval(interval);
@@ -1132,7 +1132,7 @@ export function App({
       }
     };
     syncOrderbook();
-    const timer = setInterval(syncOrderbook, 1800);
+    const timer = setInterval(syncOrderbook, 5000);
     return () => {
       mounted = false;
       clearInterval(timer);
@@ -1181,7 +1181,7 @@ export function App({
       }
     };
     void syncOpenPositionBooks();
-    const timer = setInterval(syncOpenPositionBooks, 3500);
+    const timer = setInterval(syncOpenPositionBooks, 8000);
     return () => {
       mounted = false;
       clearInterval(timer);
@@ -2341,7 +2341,7 @@ export function App({
         }
       }
     };
-    const timer = setInterval(syncLiveWallets, 15_000);
+    const timer = setInterval(syncLiveWallets, 30_000);
     return () => clearInterval(timer);
   }, [isRealExecutionEnv, useTestnetActive, readyRealVenuesKey]);
 
