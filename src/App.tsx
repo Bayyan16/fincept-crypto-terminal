@@ -1486,6 +1486,74 @@ export function App({
     };
   }, [positions, wallets, executionEnv]);
 
+  // 4-SYNC. Lightweight 30s Exchange Position Reconciliation for Real Mainnet / Testnet
+  // Detects if Binance's on-exchange Stop-Loss (STOP_MARKET) or manual close already flattened an open position,
+  // automatically clearing the slot and syncing real wallet USDT balance immediately (~10 weight/min).
+  useEffect(() => {
+    if (executionEnv === 'PAPER_SANDBOX') return;
+    const useTestnetEnv = executionEnv === 'EXCHANGE_TESTNET';
+    const openFilledFutures = positions.filter(
+      (p) =>
+        p.isRealMoney &&
+        resolveRecordExecutionEnv(p) === executionEnv &&
+        p.exchange === 'BINANCE' &&
+        p.venueMode !== 'SPOT' &&
+        p.orderState !== 'RESTING'
+    );
+    if (openFilledFutures.length === 0) return;
+    const binWallet = wallets.find(
+      (w) =>
+        w.id === 'binance_api' &&
+        w.connected &&
+        w.verifiedReal &&
+        Boolean(w.credentials?.useTestnet) === useTestnetEnv
+    );
+    if (!binWallet) return;
+
+    let active = true;
+    const syncOnce = async () => {
+      const res = await fetchRealExchangePositions(binWallet, useTestnetEnv);
+      if (!active || !res.ok) return;
+      const liveSet = new Set(
+        res.positions.map((ep) => String(ep.binanceSymbol || ep.symbol || '').toUpperCase())
+      );
+      const vanished: AgentPosition[] = [];
+      setPositions((prev) =>
+        prev.filter((p) => {
+          if (
+            !p.isRealMoney ||
+            resolveRecordExecutionEnv(p) !== executionEnv ||
+            p.exchange !== 'BINANCE' ||
+            p.venueMode === 'SPOT' ||
+            p.orderState === 'RESTING'
+          ) {
+            return true;
+          }
+          // Give newly opened positions a 12s grace window before flagging as vanished
+          const openedTs = Number((p.id.match(/(\d{13})/) || [])[1] || 0);
+          if (openedTs > 0 && Date.now() - openedTs < 12_000) return true;
+          const keyA = String(p.binanceSymbol || '').toUpperCase();
+          const keyB = String(p.symbol || '').toUpperCase();
+          if (liveSet.has(keyA) || liveSet.has(keyB)) return true;
+          vanished.push(p);
+          return false;
+        })
+      );
+      if (vanished.length > 0) {
+        refreshRealWalletBalance(binWallet, useTestnetEnv);
+        setCommandFeedback(
+          `✓ Sinkronisasi Binance Mainnet: ${vanished.map((v) => v.symbol).join(', ')} telah tertutup di bursa (SL/TP Exchange) — saldo wallet diperbarui otomatis.`
+        );
+      }
+    };
+
+    const timer = setInterval(syncOnce, 30_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [positions, wallets, executionEnv]);
+
   // 4A. Committed-State Automated Execution Dispatcher (BREAKEVEN_STOP + Auto-TP/Scratch Exits)
   // React 18 batching-safe & guarded by in-flight locks (`beStopSubmittedIdsRef` & `closingPositionIdsRef`)
   useEffect(() => {
@@ -2781,6 +2849,7 @@ export function App({
                     isRealMoney: true,
                     executionEnv: nextEnv,
                     symbol: exPos.symbol,
+                    binanceSymbol: exPos.binanceSymbol,
                     side: exPos.side,
                     marketType: 'PERP',
                     exchange: exPos.exchange,

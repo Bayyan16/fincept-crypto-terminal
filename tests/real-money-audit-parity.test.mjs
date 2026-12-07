@@ -18,13 +18,14 @@ import {
   classifyMacroNewsSentiment,
   deduplicateAndCorroborateNews,
   executeRealExchangeOrder,
+  fetchRealOpenPositions,
   getBinanceSynchronizedSnapshot,
   getRealAggregatedOrderbook,
   parseRssPubDateMs,
   resetBinanceRateLimitForTest,
   verifyAndFetchAccountBalance,
 } from '../backend/exchangeGateway.mjs';
-import { resetRlsRateLimitersForTest } from '../backend/rlsSecurityGuard.mjs';
+import { enforceRlsOrderExecutionGuard, resetRlsRateLimitersForTest } from '../backend/rlsSecurityGuard.mjs';
 import { deriveEvmAddressFromPrivateKey } from '../backend/hyperliquidSigner.mjs';
 
 const VALID_SOL_WALLET = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin';
@@ -822,4 +823,145 @@ test('Verified Live News Pipeline: parses pubDate recency, rejects stale (>48h),
   assert.equal(curated[0].impactScore, 98);
   assert.ok(curated[0].affectedAssets.includes('ETH'));
   assert.match(curated[0].verificationProof, /Corroborated \(2 verified wires/);
+});
+
+test('Mainnet Real-Money Hardening: allows micro-capital exits (<$10), recovers -2022 already-closed positions, and preserves binanceSymbol on reconciliation', async () => {
+  resetRlsRateLimitersForTest();
+
+  // 1. Micro-capital ENTRY_MAKER (<$10) stays blocked by RLS_CAPITAL_CAP_GUARD,
+  //    but SCRATCH_EXIT and BREAKEVEN_STOP on a $6.50 position MUST NEVER be blocked!
+  const blockedEntry = enforceRlsOrderExecutionGuard(
+    {
+      exchange: 'BINANCE',
+      symbol: 'SOL-PERP',
+      side: 'LONG',
+      orderPurpose: 'ENTRY_MAKER',
+      sizeUsd: 6.5,
+      price: 65,
+      credentials: { apiKey: 'testKey12345', apiSecret: 'testSecret12345' },
+    },
+    65
+  );
+  assert.equal(blockedEntry.ok, false);
+  assert.equal(blockedEntry.policy, 'RLS_CAPITAL_CAP_GUARD');
+
+  const allowedExit = enforceRlsOrderExecutionGuard(
+    {
+      exchange: 'BINANCE',
+      symbol: 'SOL-PERP',
+      side: 'LONG',
+      orderPurpose: 'SCRATCH_EXIT',
+      sizeUsd: 6.5,
+      quantity: 0.1,
+      price: 65,
+      credentials: { apiKey: 'testKey12345', apiSecret: 'testSecret12345' },
+    },
+    65
+  );
+  assert.equal(allowedExit.ok, true);
+
+  const allowedStop = enforceRlsOrderExecutionGuard(
+    {
+      exchange: 'BINANCE',
+      symbol: 'SOL-PERP',
+      side: 'LONG',
+      orderPurpose: 'BREAKEVEN_STOP',
+      sizeUsd: 6.5,
+      quantity: 0.1,
+      price: 65,
+      stopPrice: 65.1,
+      credentials: { apiKey: 'testKey12345', apiSecret: 'testSecret12345' },
+    },
+    65
+  );
+  assert.equal(allowedStop.ok, true);
+
+  // 2. Binance Futures -2022 ReduceOnly rejected on already-closed position -> confirms positionAmt=0 and returns ok:true, alreadyClosed:true
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/fapi/v1/time')) {
+        return new Response(JSON.stringify({ serverTime: Date.now() }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/fapi/v1/exchangeInfo')) {
+        return new Response(
+          JSON.stringify({
+            symbols: [
+              {
+                symbol: '1000BONKUSDT',
+                filters: [
+                  { filterType: 'LOT_SIZE', stepSize: '1', minQty: '1' },
+                  { filterType: 'PRICE_FILTER', tickSize: '0.00001' },
+                  { filterType: 'MIN_NOTIONAL', notional: '5' },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('/fapi/v1/order') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ code: -2022, msg: 'ReduceOnly Order is rejected.' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/fapi/v2/positionRisk') && u.includes('symbol=1000BONKUSDT')) {
+        return new Response(JSON.stringify([{ symbol: '1000BONKUSDT', positionAmt: '0' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('/fapi/v2/positionRisk')) {
+        return new Response(
+          JSON.stringify([
+            {
+              symbol: '1000BONKUSDT',
+              positionAmt: '500',
+              entryPrice: '0.025',
+              markPrice: '0.026',
+              leverage: '5',
+              unRealizedProfit: '0.50',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    const alreadyClosedRes = await executeRealExchangeOrder({
+      exchange: 'BINANCE',
+      symbol: 'kBONK-PERP',
+      binanceSymbol: '1000BONKUSDT',
+      side: 'LONG',
+      orderPurpose: 'SCRATCH_EXIT',
+      sizeUsd: 8.0,
+      quantity: 320,
+      price: 0.025,
+      marketType: 'PERP',
+      venueMode: 'FUTURES',
+      credentials: { apiKey: 'testKey12345', apiSecret: 'testSecret12345' },
+      useTestnet: false,
+    });
+    assert.equal(alreadyClosedRes.ok, true);
+    assert.equal(alreadyClosedRes.alreadyClosed, true);
+    assert.equal(alreadyClosedRes.status, 'ALREADY_CLOSED');
+
+    const recon = await fetchRealOpenPositions({
+      providerId: 'binance_api',
+      credentials: { apiKey: 'testKey12345', apiSecret: 'testSecret12345' },
+      useTestnet: false,
+    });
+    assert.equal(recon.ok, true);
+    assert.equal(recon.positions.length, 1);
+    assert.equal(recon.positions[0].symbol, 'kBONK-PERP');
+    assert.equal(recon.positions[0].binanceSymbol, '1000BONKUSDT');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

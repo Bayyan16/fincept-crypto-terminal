@@ -515,8 +515,12 @@ export function enforceRlsOrderExecutionGuard(payload = {}, liveMarkPrice = 0) {
     return { ok: false, policy: 'RLS_NUMERIC_SANITY', rlsOwnerId, error: err };
   }
 
-  if (!Number.isFinite(numSizeUsd) || numSizeUsd < MIN_SINGLE_ORDER_USD || numSizeUsd > MAX_SINGLE_ORDER_USD) {
-    const err = `[RLS CAPITAL GUARD] Ukuran order ($${numSizeUsd}) berada di luar batas keamanan per-transaksi ($${MIN_SINGLE_ORDER_USD} – $${MAX_SINGLE_ORDER_USD.toLocaleString()}).`;
+  const isRiskReducingPurpose =
+    orderPurpose === 'SCRATCH_EXIT' || orderPurpose === 'BREAKEVEN_STOP';
+  const effectiveMinOrderUsd = isRiskReducingPurpose ? 0.01 : MIN_SINGLE_ORDER_USD;
+  const effectiveMaxOrderUsd = isRiskReducingPurpose ? MAX_SINGLE_ORDER_USD * 2 : MAX_SINGLE_ORDER_USD;
+  if (!Number.isFinite(numSizeUsd) || numSizeUsd < effectiveMinOrderUsd || numSizeUsd > effectiveMaxOrderUsd) {
+    const err = `[RLS CAPITAL GUARD] Ukuran order ($${numSizeUsd}) berada di luar batas keamanan per-transaksi ($${effectiveMinOrderUsd} – $${effectiveMaxOrderUsd.toLocaleString()}).`;
     recordRlsAuditEvent({ action: 'EXECUTE_ORDER', policy: 'RLS_CAPITAL_CAP_GUARD', allowed: false, rlsOwnerId, exchange, symbol, reason: err });
     return { ok: false, policy: 'RLS_CAPITAL_CAP_GUARD', rlsOwnerId, error: err };
   }

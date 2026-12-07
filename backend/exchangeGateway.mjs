@@ -4448,6 +4448,42 @@ export async function executeRealExchangeOrder(payload) {
       return executeBinanceSpotOrder();
     }
 
+    // Graceful Already-Closed Recovery on SCRATCH_EXIT (-2022 ReduceOnly rejected because exchange SL/manual close already flattened position):
+    if (res.data?.code === -2022 && orderPurpose === 'SCRATCH_EXIT') {
+      try {
+        const chkTs = await getSyncedBinanceTimestamp(baseUrl, true);
+        const chkQ = `symbol=${encodeURIComponent(resolvedBinSymbol)}&recvWindow=10000&timestamp=${chkTs}`;
+        const chkSig = crypto.createHmac('sha256', apiSecret.trim()).update(chkQ).digest('hex');
+        const chkRes = await fetchJsonWithTimeout(
+          `${baseUrl}/fapi/v2/positionRisk?${chkQ}&signature=${chkSig}`,
+          { method: 'GET', headers: { 'X-MBX-APIKEY': apiKey.trim() } },
+          4200,
+          true
+        );
+        const posRow = Array.isArray(chkRes.data)
+          ? chkRes.data.find((p) => String(p?.symbol || '').toUpperCase() === resolvedBinSymbol)
+          : null;
+        if (chkRes.ok && (!posRow || Math.abs(parseFloat(posRow.positionAmt || '0')) === 0)) {
+          const normQty = Number((binOrderQty / (normBin.qtyScale || 1)).toFixed(8));
+          return {
+            ok: true,
+            alreadyClosed: true,
+            exchange: 'BINANCE',
+            venueMode: 'FUTURES',
+            orderId: `EXCHANGE-CLOSED-${Date.now()}`,
+            status: 'ALREADY_CLOSED',
+            orderState: 'FILLED',
+            requestedQty: normQty,
+            filledQty: normQty,
+            executedQty: normQty,
+            executedPrice: Number(price),
+          };
+        }
+      } catch {
+        // fall through to standard rejection
+      }
+    }
+
     if (!res.ok || res.data?.code) {
       return {
         ok: false,
@@ -5927,6 +5963,7 @@ export async function fetchRealOpenPositions(payload = {}) {
         return {
           exchange: 'BINANCE',
           symbol: sym,
+          binanceSymbol: rawSym,
           side: amt >= 0 ? 'LONG' : 'SHORT',
           executedQty: Math.abs(amt),
           entryPrice,
