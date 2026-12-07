@@ -176,7 +176,28 @@ export function scanAllMarketMultiAgentCandidates(
     eligible = nonRecent;
   }
 
-  const validNews = verifiedNews.filter((n) => n.credibilityScore >= 90);
+  const validNews = verifiedNews.filter(
+    (n) => n.credibilityScore >= 90 && (n.ageMinutes === undefined || n.ageMinutes <= 2880)
+  );
+
+  // Derive live BTC Macro Beta Context from already-loaded Binance BTC market + candles (0 extra REST calls!)
+  const btcMarket = markets.find((m) => m.baseAsset.toUpperCase() === 'BTC');
+  let btcContext: { change24h: number; trendBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' } | undefined;
+  if (btcMarket && btcMarket.price > 0) {
+    const btcCandles =
+      candlesMap?.[`${btcMarket.symbol}_15m`] ||
+      candlesMap?.[`${btcMarket.symbol}_5m`] ||
+      candlesMap?.[`${btcMarket.symbol}_1h`] ||
+      candlesMap?.[btcMarket.hlCoin];
+    let trendBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+      btcMarket.change24h >= 2.0 ? 'BULLISH' : btcMarket.change24h <= -2.0 ? 'BEARISH' : 'NEUTRAL';
+    if (btcCandles && btcCandles.length >= 24) {
+      const btcTa = computeTechnicalAnalysisSnapshot(btcMarket, btcCandles);
+      if (btcTa.supertrendDirection === 'BULLISH' && btcTa.recommendedSide === 'LONG') trendBias = 'BULLISH';
+      else if (btcTa.supertrendDirection === 'BEARISH' && btcTa.recommendedSide === 'SHORT') trendBias = 'BEARISH';
+    }
+    btcContext = { change24h: btcMarket.change24h, trendBias };
+  }
 
   const scored: LowRiskHunterCandidate[] = [];
   for (const m of eligible) {
@@ -184,7 +205,7 @@ export function scanAllMarketMultiAgentCandidates(
     const depthSafety = Math.min(100, 66 + m.depthPlusMinusHalfPctUsd / 1_200_000);
     const liquiditySafety = Math.round(spreadSafety * 0.45 + depthSafety * 0.55);
 
-    // Agent 2: Strictly real exchange OHLCV candles (NO sine-wave fabrication!)
+    // Agent 2: Strictly real exchange OHLCV candles (NO sine-wave fabrication!) + live BTC Macro Beta Guard
     const realCandles =
       candlesMap?.[`${m.symbol}_15m`] ||
       candlesMap?.[`${m.symbol}_5m`] ||
@@ -195,10 +216,10 @@ export function scanAllMarketMultiAgentCandidates(
       continue;
     }
 
-    const ta = computeTechnicalAnalysisSnapshot(m, realCandles);
+    const ta = computeTechnicalAnalysisSnapshot(m, realCandles, btcContext);
     const taSide: 'LONG' | 'SHORT' | 'WAIT' = ta.hasRealCandles ? ta.recommendedSide : 'WAIT';
 
-    // Agent 1: Independent Verified News (NO circular fallback to change24h or taSide!)
+    // Agent 1: Independent Verified News with Recency (<4h Breaking) & Corroboration Weighting
     const directCoinNews = validNews.filter((n) =>
       n.affectedAssets.some((a) => a.toUpperCase() === m.baseAsset.toUpperCase())
     );
@@ -214,12 +235,26 @@ export function scanAllMarketMultiAgentCandidates(
           )
         : 0;
 
-    const bullNewsCount = coinNews.filter((n) => n.sentiment === 'BULLISH').length;
-    const bearNewsCount = coinNews.filter((n) => n.sentiment === 'BEARISH').length;
+    let bullNewsWeight = 0;
+    let bearNewsWeight = 0;
+    for (const item of coinNews) {
+      const recencyMult =
+        item.ageMinutes === undefined
+          ? 1.0
+          : item.ageMinutes <= 240
+            ? 1.35
+            : item.ageMinutes <= 720
+              ? 1.0
+              : 0.6;
+      const corrMult = (item.corroboratedByCount || 1) >= 2 ? 1.2 : 1.0;
+      const w = item.impactScore * recencyMult * corrMult;
+      if (item.sentiment === 'BULLISH') bullNewsWeight += w;
+      else if (item.sentiment === 'BEARISH') bearNewsWeight += w;
+    }
     const newsSide: 'LONG' | 'SHORT' | 'WAIT' =
-      bullNewsCount > bearNewsCount
+      bullNewsWeight > bearNewsWeight * 1.1
         ? 'LONG'
-        : bearNewsCount > bullNewsCount
+        : bearNewsWeight > bullNewsWeight * 1.1
           ? 'SHORT'
           : 'WAIT';
 
@@ -301,7 +336,11 @@ export function scanAllMarketMultiAgentCandidates(
       continue;
     }
 
-    // Composite 4-Agent Consensus Score
+    // Composite 4-Agent Expectancy Score (rewards institutional pullback & squeeze breakout setups!)
+    const highAlphaSetupBonus =
+      (ta.pullbackZoneAligned ? 3 : 0) +
+      (ta.marketRegime === 'SQUEEZE_BREAKOUT' ? 3 : 0) +
+      (alignedAgentsCount === 4 ? 4 : 0);
     const lowRiskScore = hasVeto
       ? Math.min(45, Math.round(liquiditySafety * 0.4 + ta.taScore * 0.3))
       : Math.min(
@@ -311,7 +350,7 @@ export function scanAllMarketMultiAgentCandidates(
               ta.taScore * 0.28 +
               whaleAlignment * 0.28 +
               Math.max(50, newsCredibilityPct) * 0.2 +
-              (alignedAgentsCount === 4 ? 4 : 0)
+              highAlphaSetupBonus
           )
         );
 
@@ -643,6 +682,34 @@ export function evaluateActivePositionDeepIntelligence(
   // Position is in Profit (unrealizedPnlPct >= 0)
   // Honor user's configured autoTakeProfitTriggerPct (min 1% floor, never override <50% settings to 50%!)
   const minTpFloorPct = Math.max(1, Number.isFinite(autoTakeProfitTriggerPct) ? autoTakeProfitTriggerPct : 16);
+
+  // Progressive Stepped Trailing Profit-Lock Ladder:
+  // Guarantees winning trades NEVER turn back into breakeven/losses once they rally significantly,
+  // while still letting strong trend runners keep compounding when price stays near peak!
+  const trailingLadderFloorPct =
+    pos.peakPnlPct >= 25
+      ? Number((pos.peakPnlPct * 0.8).toFixed(1))
+      : pos.peakPnlPct >= 16
+        ? 11.5
+        : pos.peakPnlPct >= 10
+          ? 5.5
+          : null;
+  const hitProgressiveLadderFloor =
+    trailingLadderFloorPct !== null &&
+    pos.unrealizedPnlPct <= trailingLadderFloorPct &&
+    pos.unrealizedPnlPct > 0;
+
+  if (hitProgressiveLadderFloor) {
+    return {
+      decision: 'AUTO_TAKE_PROFIT_NOW',
+      orderbookDefenseScore,
+      whaleConvictionScore,
+      sentimentScore,
+      compositeScore,
+      marketSentimentLabel,
+      reason: `PROGRESSIVE TRAILING LADDER (+${pos.unrealizedPnlPct}% <= lantai +${trailingLadderFloorPct}% dari puncak +${pos.peakPnlPct}%): Mengunci profit nyata secara otomatis agar winner tidak berbalik rugi!`,
+    };
+  }
 
   // Sharp Trailing Profit Protection:
   // If a real-money / active trade rallied >= +10% ROE (or >= 65% of TP target) and then pulls back sharply

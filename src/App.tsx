@@ -591,6 +591,14 @@ export function App({
     return next;
   }, [rawCurrentCandles, activePair.price]);
 
+  const btcMacroContext = useMemo(() => {
+    const btcMkt = markets.find((m) => m.baseAsset.toUpperCase() === 'BTC');
+    if (!btcMkt || !(btcMkt.price > 0)) return undefined;
+    const trendBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+      btcMkt.change24h >= 2.0 ? 'BULLISH' : btcMkt.change24h <= -2.0 ? 'BEARISH' : 'NEUTRAL';
+    return { change24h: btcMkt.change24h, trendBias };
+  }, [markets]);
+
   const forumConsensus = useMemo(
     () =>
       runMultiAgentForumConsensus(
@@ -600,7 +608,8 @@ export function App({
         currentCandles,
         effectiveVerifiedNews,
         whalePositions,
-        orderSizeUsdInput
+        orderSizeUsdInput,
+        btcMacroContext
       ),
     [
       activePair,
@@ -610,6 +619,7 @@ export function App({
       effectiveVerifiedNews,
       whalePositions,
       orderSizeUsdInput,
+      btcMacroContext,
     ]
   );
 
@@ -2126,6 +2136,18 @@ export function App({
           hasRealOrderbook: true,
           hasRealCandles: true,
         };
+        const btcMktLive = marketsRef.current.find((m) => m.baseAsset.toUpperCase() === 'BTC');
+        const btcCtxLive =
+          btcMktLive && btcMktLive.price > 0
+            ? {
+                change24h: btcMktLive.change24h,
+                trendBias: (btcMktLive.change24h >= 2.0
+                  ? 'BULLISH'
+                  : btcMktLive.change24h <= -2.0
+                    ? 'BEARISH'
+                    : 'NEUTRAL') as 'BULLISH' | 'BEARISH' | 'NEUTRAL',
+              }
+            : undefined;
         const fullConsensus = runMultiAgentForumConsensus(
           verifiedPair,
           liveBook,
@@ -2133,7 +2155,8 @@ export function App({
           liveCandles,
           effectiveVerifiedNewsRef.current,
           whalePositions,
-          safeSizing.sizeUsd
+          safeSizing.sizeUsd,
+          btcCtxLive
         );
         if (
           fullConsensus.hasVeto ||

@@ -316,14 +316,79 @@ function computeAtr14(candles: CandlePoint[]): number {
   return atr;
 }
 
+export interface BtcMacroContext {
+  change24h: number;
+  trendBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+}
+
+function computeMfi14(series: CandlePoint[]): number {
+  if (series.length < 15) return 50;
+  let posFlow = 0;
+  let negFlow = 0;
+  const start = Math.max(1, series.length - 14);
+  for (let i = start; i < series.length; i++) {
+    const cur = series[i];
+    const prev = series[i - 1];
+    const tpCur = (cur.high + cur.low + cur.close) / 3;
+    const tpPrev = (prev.high + prev.low + prev.close) / 3;
+    const rawMf = tpCur * Math.max(0, Number(cur.volume) || 0);
+    if (tpCur > tpPrev) posFlow += rawMf;
+    else if (tpCur < tpPrev) negFlow += rawMf;
+  }
+  if (posFlow === 0 && negFlow === 0) return 50;
+  if (negFlow === 0) return 96;
+  const ratio = posFlow / negFlow;
+  return Number((100 - 100 / (1 + ratio)).toFixed(1));
+}
+
+function computeSupertrendDirection(
+  series: CandlePoint[],
+  period = 10,
+  multiplier = 3.0
+): 'BULLISH' | 'BEARISH' {
+  if (series.length < period + 2) return 'BULLISH';
+  let finalUpper = Infinity;
+  let finalLower = -Infinity;
+  let dir: 'BULLISH' | 'BEARISH' = 'BULLISH';
+  for (let i = period; i < series.length; i++) {
+    let trSum = 0;
+    for (let j = i - period + 1; j <= i; j++) {
+      const c = series[j];
+      const p = series[j - 1];
+      trSum += Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
+    }
+    const atr = trSum / period;
+    const cur = series[i];
+    const prev = series[i - 1];
+    const hl2 = (cur.high + cur.low) / 2;
+    const basicUpper = hl2 + multiplier * atr;
+    const basicLower = hl2 - multiplier * atr;
+
+    if (i === period) {
+      finalUpper = basicUpper;
+      finalLower = basicLower;
+      dir = cur.close >= hl2 ? 'BULLISH' : 'BEARISH';
+    } else {
+      finalUpper = basicUpper < finalUpper || prev.close > finalUpper ? basicUpper : finalUpper;
+      finalLower = basicLower > finalLower || prev.close < finalLower ? basicLower : finalLower;
+      if (dir === 'BULLISH' && cur.close < finalLower) dir = 'BEARISH';
+      else if (dir === 'BEARISH' && cur.close > finalUpper) dir = 'BULLISH';
+    }
+  }
+  return dir;
+}
+
 /**
  * AGENT 2 ENGINE: Quantitative Technical Analysis & Price Action Structure Agent
  * Computes Price Action (BOS/CHoCH, Swing High/Low, Key Support S1/S2 & Resistance R1/R2),
- * EMA 20 / EMA 50 / EMA 200 Stack, RSI (14), MACD (12,26,9), Bollinger Bands (20,2), and ATR (14).
+ * EMA 20 / EMA 50 / EMA 200 Stack, RSI (14), MFI (14), Supertrend (10,3), MACD (12,26,9),
+ * Bollinger Bands (20,2), VWAP, ADX (14), 1H HTF Confluence, Volatility Squeeze Breakout,
+ * Institutional Pullback Zone, BTC Macro Beta Guard, and ATR (14).
  */
 export function computeTechnicalAnalysisSnapshot(
   pair: MarketPair,
-  rawCandles?: CandlePoint[]
+  rawCandles?: CandlePoint[],
+  btcContext?: BtcMacroContext
 ): TechnicalAnalysisSnapshot {
   const hasRealCandles = Boolean(rawCandles && rawCandles.length >= 24);
   const lastPrice = pair.price > 0 ? pair.price : rawCandles?.[rawCandles.length - 1]?.close || 1;
@@ -658,14 +723,90 @@ export function computeTechnicalAnalysisSnapshot(
   if (pair.obiScore >= 0.15) bullPoints += 4;
   else if (pair.obiScore <= -0.15) bullPoints -= 4;
 
+  // 6D. Deep Institutional Indicators: MFI(14) Volume-Weighted RSI, Supertrend(10,3), Squeeze Breakout,
+  //     EMA20/VWAP Pullback Zone & BTC Macro Beta Guard (all zero extra REST calls!)
+  const mfi14 = computeMfi14(series);
+  const supertrendDirection = computeSupertrendDirection(series, 10, 3.0);
+
+  // Check prior BB width to detect genuine Volatility Squeeze -> Expansion Breakout!
+  let prevBbWidthPct = bbWidthPct;
+  if (closes.length >= 25) {
+    const prevSlice20 = closes.slice(-24, -4);
+    const prevMean = prevSlice20.reduce((a, b) => a + b, 0) / prevSlice20.length;
+    const prevVar = prevSlice20.reduce((a, v) => a + (v - prevMean) ** 2, 0) / prevSlice20.length;
+    const prevStd = Math.sqrt(prevVar);
+    prevBbWidthPct = prevMean > 0 ? ((4 * prevStd) / prevMean) * 100 : bbWidthPct;
+  }
+  const isSqueezeBreakout =
+    (prevBbWidthPct <= 2.4 || bbWidthPct <= 2.4) &&
+    rvol >= 1.35 &&
+    (isGreenBounceImpulse || isRedBreakdownImpulse);
+
+  const marketRegime: TechnicalAnalysisSnapshot['marketRegime'] = isSqueezeBreakout
+    ? 'SQUEEZE_BREAKOUT'
+    : adx14 < 16
+      ? 'CHOPPY_RANGE'
+      : supertrendDirection === 'BULLISH' && lastPrice >= ema20
+        ? 'TRENDING_UP'
+        : supertrendDirection === 'BEARISH' && lastPrice <= ema20
+          ? 'TRENDING_DOWN'
+          : 'CHOPPY_RANGE';
+
+  // Institutional Pullback Zone: clean entry near EMA20 or VWAP in the direction of 1H HTF & Supertrend!
+  const atrUnit = Math.max(lastPrice * 0.001, atr14Raw);
+  const distEma20Atr = (lastPrice - ema20) / atrUnit;
+  const distVwapAtr = (lastPrice - vwapPrice) / atrUnit;
+  const isBullPullbackZone =
+    htf1hBias === 'BULLISH' &&
+    supertrendDirection === 'BULLISH' &&
+    isGreenBounceImpulse &&
+    ((distEma20Atr >= -0.35 && distEma20Atr <= 1.15) || (distVwapAtr >= -0.35 && distVwapAtr <= 1.15));
+  const isBearPullbackZone =
+    htf1hBias === 'BEARISH' &&
+    supertrendDirection === 'BEARISH' &&
+    isRedBreakdownImpulse &&
+    ((distEma20Atr <= 0.35 && distEma20Atr >= -1.15) || (distVwapAtr <= 0.35 && distVwapAtr >= -1.15));
+  const pullbackZoneAligned = isBullPullbackZone || isBearPullbackZone;
+
   // Wick rejection & RSI divergence penalties (prevent buying blow-off tops or shorting liquidity-sweep bottoms!)
   if (shootingStarTrap) bullPoints -= 9;
   if (hammerSpringTrap) bullPoints += 9;
   if (rsiDivergence === 'BEARISH_DIV') bullPoints -= 10;
   else if (rsiDivergence === 'BULLISH_DIV') bullPoints += 10;
 
-  // Dampen choppy/sideways regime (ADX < 16) toward neutral so agent refuses low-quality chop!
-  if (adx14 < 16) {
+  // Deep Quant Score Contributions: Supertrend(10,3), MFI(14), Squeeze Breakout & Institutional Pullback Zone
+  if (supertrendDirection === 'BULLISH') bullPoints += 5;
+  else bullPoints -= 5;
+
+  if (mfi14 >= 56 && mfi14 <= 80) bullPoints += 4;
+  else if (mfi14 <= 44 && mfi14 >= 20) bullPoints -= 4;
+  else if (mfi14 >= 86 && rsi14 >= 70) bullPoints -= 6; // volume-backed blow-off exhaustion
+  else if (mfi14 <= 14 && rsi14 <= 30) bullPoints += 6; // volume-backed capitulation spring
+
+  if (isSqueezeBreakout) {
+    if (isGreenBounceImpulse) bullPoints += 6;
+    else if (isRedBreakdownImpulse) bullPoints -= 6;
+  }
+  if (isBullPullbackZone) bullPoints += 5;
+  else if (isBearPullbackZone) bullPoints -= 5;
+
+  // BTC Macro Beta / Correlation Guard for Altcoins (prevents fighting a live BTC dump/pump!)
+  const isAltcoin = pair.baseAsset.toUpperCase() !== 'BTC';
+  const btcMacroBias = btcContext?.trendBias ?? 'NEUTRAL';
+  let btcMacroVetoLong = false;
+  let btcMacroVetoShort = false;
+  if (isAltcoin && btcContext) {
+    if (btcContext.trendBias === 'BEARISH' || btcContext.change24h <= -2.5) {
+      bullPoints -= 7;
+      if (btcContext.change24h <= -4.0 && pair.change24h < 4.0) btcMacroVetoLong = true;
+    } else if (btcContext.trendBias === 'BULLISH' || btcContext.change24h >= 2.5) {
+      bullPoints += 7;
+      if (btcContext.change24h >= 4.0 && pair.change24h > -4.0) btcMacroVetoShort = true;
+    }
+  }
+
+  // Dampen choppy/sideways regime (ADX < 16) toward neutral unless a clean Volatility Squeeze Breakout fires!
+  if (adx14 < 16 && !isSqueezeBreakout) {
     bullPoints = 50 + (bullPoints - 50) * 0.5;
   }
 
@@ -679,15 +820,19 @@ export function computeTechnicalAnalysisSnapshot(
 
   const overextendedLongTrap =
     shootingStarTrap ||
+    btcMacroVetoLong ||
     ema20StretchAtr >= 3.8 ||
     (ema20StretchAtr >= 2.6 && rsi14 >= 72) ||
     (rsi14 >= 74 && bbPercentB >= 0.96) ||
+    (mfi14 >= 88 && rsi14 >= 72) ||
     (distToRawHighPct >= 0 && distToRawHighPct <= 0.25 && rvol < 1.35);
   const overextendedShortTrap =
     hammerSpringTrap ||
+    btcMacroVetoShort ||
     ema20StretchAtr <= -3.8 ||
     (ema20StretchAtr <= -2.6 && rsi14 <= 28) ||
     (rsi14 <= 26 && bbPercentB <= 0.04) ||
+    (mfi14 <= 12 && rsi14 <= 28) ||
     (distToRawLowPct >= 0 && distToRawLowPct <= 0.25 && rvol < 1.35);
 
   let recommendedSide: 'LONG' | 'SHORT' | 'WAIT' =
@@ -698,17 +843,33 @@ export function computeTechnicalAnalysisSnapshot(
   const directionalConviction =
     recommendedSide === 'WAIT'
       ? 50
-      : Math.min(99, Math.max(58, Math.round(52 + Math.abs(bullPoints - 50) * 1.05 + (adx14 >= 22 ? 4 : 0))));
+      : Math.min(
+          99,
+          Math.max(
+            58,
+            Math.round(
+              52 +
+                Math.abs(bullPoints - 50) * 1.05 +
+                (adx14 >= 22 ? 4 : 0) +
+                (pullbackZoneAligned ? 3 : 0) +
+                (isSqueezeBreakout ? 3 : 0)
+            )
+          )
+        );
 
   const filterNote =
     rsiDivergence !== 'NONE'
       ? ` | ${rsiDivergence}`
-      : shootingStarTrap
-        ? ' | UPPER WICK TRAP'
-        : hammerSpringTrap
-          ? ' | LOWER WICK SPRING'
-          : '';
-  const summary = `${structureLabel} | 1H HTF: ${htf1hBias}${filterNote} | ${emaAlignmentLabel} | VWAP $${formatSmartPrice(vwapPrice).toLocaleString()} | ADX(14): ${adx14} | RVOL: ${rvol}x | RSI(14): ${rsi14} | MACD: ${macdState.replace(
+      : isSqueezeBreakout
+        ? ' | SQUEEZE BREAKOUT'
+        : pullbackZoneAligned
+          ? ' | EMA20/VWAP PULLBACK'
+          : shootingStarTrap
+            ? ' | UPPER WICK TRAP'
+            : hammerSpringTrap
+              ? ' | LOWER WICK SPRING'
+              : '';
+  const summary = `${structureLabel} | Regime: ${marketRegime} | Supertrend: ${supertrendDirection} | 1H HTF: ${htf1hBias}${filterNote} | ${emaAlignmentLabel} | VWAP $${formatSmartPrice(vwapPrice).toLocaleString()} | ADX(14): ${adx14} | MFI(14): ${mfi14} | RVOL: ${rvol}x | RSI(14): ${rsi14} | MACD: ${macdState.replace(
     /_/g,
     ' '
   )} | S1 $${support1.toLocaleString()} / R1 $${resistance1.toLocaleString()}`;
@@ -746,6 +907,11 @@ export function computeTechnicalAnalysisSnapshot(
     bbState,
     atr14,
     atrPct,
+    mfi14,
+    supertrendDirection,
+    marketRegime,
+    pullbackZoneAligned,
+    btcMacroBias,
     taScore: directionalConviction,
     recommendedSide,
     summary,
@@ -882,7 +1048,8 @@ export function runMultiAgentForumConsensus(
   candles?: CandlePoint[],
   verifiedNews: VerifiedNewsItem[] = INITIAL_VERIFIED_NEWS,
   whalePositions: WhalePositionItem[] = [],
-  baseOrderSizeUsd = 500
+  baseOrderSizeUsd = 500,
+  btcContext?: BtcMacroContext
 ): MultiAgentForumConsensus {
   const now = new Date();
   const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(
@@ -891,16 +1058,17 @@ export function runMultiAgentForumConsensus(
 
   // --- AGENT 2: TECHNICAL ANALYST & PRICE ACTION STRUCTURE AGENT ---
   // Strictly independent: NEVER replace WAIT with change24h sign!
-  const ta = computeTechnicalAnalysisSnapshot(pair, candles);
+  const ta = computeTechnicalAnalysisSnapshot(pair, candles, btcContext);
   const taVoteDir: 'LONG' | 'SHORT' | 'WAIT' = ta.hasRealCandles ? ta.recommendedSide : 'WAIT';
 
-  // --- AGENT 1: BLOOMBERG & MACRO VERIFIED NEWS AGENT (90-100% VALIDITY, INDEPENDENT OF TA/PRICE) ---
+  // --- AGENT 1: BLOOMBERG & MACRO VERIFIED NEWS AGENT (90-100% VALIDITY, FRESHNESS & CORROBORATION WEIGHTED) ---
   const cryptoSemanticGate =
-    /\b(crypto|bitcoin|btc|ethereum|eth|solana|sol|hyperliquid|hype|defi|token|stablecoin|usdc|usdt|etf|sec|cftc|fed|fomc|powell|rate cut|rate hike|inflation|cpi|treasury|yield|tariff|liquidity|blackrock|ibit|fidelity|whale|on-chain|binance|coinbase|dex|perp|derivatives|institutional|altcoin|xrp|bnb|doge|avax|sui|ton|link|tao|render|ondo|aave|uni|pepe)\b/i;
+    /\b(crypto|bitcoin|btc|ethereum|eth|solana|sol|hyperliquid|hype|defi|token|stablecoin|usdc|usdt|etf|sec|cftc|fed|fomc|powell|rate cut|rate hike|inflation|cpi|treasury|yield|tariff|liquidity|blackrock|ibit|fidelity|whale|on-chain|binance|coinbase|dex|perp|derivatives|institutional|altcoin|xrp|bnb|doge|avax|sui|ton|link|tao|render|ondo|aave|uni|pepe|ada|dot|near|apt|sei|inj|tia|ena|jup|arb|op|ltc|bch)\b/i;
 
   const validNewsPool = verifiedNews.filter(
     (n) =>
       n.credibilityScore >= 90 &&
+      (n.ageMinutes === undefined || n.ageMinutes <= 2880) &&
       (cryptoSemanticGate.test(`${n.headline} ${n.summary}`) ||
         n.affectedAssets.some((a) => a.toUpperCase() === pair.baseAsset.toUpperCase()))
   );
@@ -912,7 +1080,7 @@ export function runMultiAgentForumConsensus(
   );
   const matchedNews = (directNews.length > 0 ? [...directNews, ...macroNews] : macroNews).slice(
     0,
-    4
+    5
   );
 
   const newsCredibilityAvg =
@@ -924,11 +1092,25 @@ export function runMultiAgentForumConsensus(
 
   let newsBullWeight = 0;
   let newsBearWeight = 0;
+  let breakingCount = 0;
+  let maxCorroboration = 1;
   for (const item of matchedNews) {
     const isDirect = item.affectedAssets.some(
       (a) => a.toUpperCase() === pair.baseAsset.toUpperCase()
     );
-    const mult = isDirect ? 2.8 : 0.5;
+    const recencyMult =
+      item.ageMinutes === undefined
+        ? 1.0
+        : item.ageMinutes <= 240
+          ? 1.35
+          : item.ageMinutes <= 720
+            ? 1.0
+            : 0.6;
+    if (item.ageMinutes !== undefined && item.ageMinutes <= 240) breakingCount++;
+    const corrCount = item.corroboratedByCount || 1;
+    if (corrCount > maxCorroboration) maxCorroboration = corrCount;
+    const corroborationMult = corrCount >= 2 ? 1.2 : 1.0;
+    const mult = (isDirect ? 2.8 : 0.5) * recencyMult * corroborationMult;
     if (item.sentiment === 'BULLISH') newsBullWeight += item.impactScore * mult;
     else if (item.sentiment === 'BEARISH') newsBearWeight += item.impactScore * mult;
   }
@@ -943,40 +1125,47 @@ export function runMultiAgentForumConsensus(
           ? 'SHORT'
           : 'WAIT';
 
+  const topNewsItem = directNews[0] || matchedNews[0];
   const topHeadline =
-    directNews[0]?.headline ||
-    matchedNews[0]?.headline ||
+    topNewsItem?.headline ||
     `Bloomberg Crypto Desk: ${pair.baseAsset} Institutional Liquidity & Derivatives Basis (${newsVoteDir})`;
+  const topCatalystTag = topNewsItem?.catalystTag || 'MARKET_WIRE';
+  const freshnessLabel =
+    topNewsItem?.ageMinutes !== undefined
+      ? topNewsItem.ageMinutes <= 240
+        ? `BREAKING ${topNewsItem.timestamp}`
+        : topNewsItem.timestamp
+      : topNewsItem?.timestamp || 'LIVE WIRE';
 
   const agent1Vote: SpecialistAgentVote = {
     agentId: 'BLOOMBERG_NEWS',
     agentName: 'AGENT 1 • BLOOMBERG & MACRO NEWS INTEL',
     badge: 'BBG-WIRE 90-100%',
-    specialty: 'Bloomberg Terminal News, Macro Fed/ETF & 90–100% Verified Catalyst Filter',
+    specialty: 'Bloomberg, CoinDesk, Cointelegraph & Decrypt Live Verified Wire (Freshness + Corroboration)',
     vote: newsVoteDir,
     score: newsVoteDir === 'WAIT' ? 55 : Math.min(99, Math.max(78, newsCredibilityAvg)),
     credibilityOrAccuracyPct: newsCredibilityAvg,
-    headline: `[VALID ${newsCredibilityAvg}%] ${topHeadline}`,
-    rationale: `Berita & katalis makro/koin diuji silang (akurasi ${newsCredibilityAvg}% >= ambang 90%, bebas bias). Katalis mendukung arah ${newsVoteDir} pada ${pair.symbol}.`,
+    headline: `[VALID ${newsCredibilityAvg}% • ${freshnessLabel}] ${topHeadline}`,
+    rationale: `Berita & katalis konkret (${topCatalystTag}) diuji silang dari media resmi (${newsCredibilityAvg}% >= 90%, ${breakingCount} breaking <4j, koroborasi ${maxCorroboration}x). Katalis mendukung arah ${newsVoteDir} pada ${pair.symbol}.`,
     metricsPillars: [
-      `Akurasi Berita: ${newsCredibilityAvg}% Valid`,
-      `Sumber: ${directNews[0]?.source || matchedNews[0]?.source || 'Bloomberg Crypto Wire'}`,
-      `Katalis: ${newsVoteDir === 'LONG' ? 'Bullish Institutional' : 'Bearish Distribution'}`,
+      `Akurasi Berita: ${newsCredibilityAvg}% Valid (${freshnessLabel})`,
+      `Sumber: ${topNewsItem?.source || 'Bloomberg Crypto Wire'}${maxCorroboration >= 2 ? ` (${maxCorroboration}x Corroborated)` : ''}`,
+      `Katalis Konkret: ${topCatalystTag} → ${newsVoteDir === 'LONG' ? 'Bullish Institutional' : newsVoteDir === 'SHORT' ? 'Bearish Risk-Off' : 'Neutral/Wait'}`,
     ],
     subSkills: [
       {
-        name: 'Skill 1A • Crypto/Macro Semantic Gate',
-        status: `${matchedNews.length} Berita Valid (${pair.baseAsset}/Macro)`,
+        name: 'Skill 1A • Multi-Wire Crypto/Macro Semantic Gate',
+        status: `${matchedNews.length} Berita Valid (${breakingCount} Breaking <4j)`,
         score: Math.min(99, newsCredibilityAvg + 1),
       },
       {
-        name: 'Skill 1B • Cross-Chain Truth Audit (90-100%)',
-        status: `${newsCredibilityAvg}% Verified Zero-Hoax`,
+        name: 'Skill 1B • Cross-Outlet Truth & Recency Audit',
+        status: `${newsCredibilityAvg}% Verified • ${maxCorroboration}x Corroboration`,
         score: newsCredibilityAvg,
       },
       {
-        name: 'Skill 1C • Catalyst Impact & Urgency Matrix',
-        status: `${newsVoteDir === 'LONG' ? 'Bullish ETF/Flow' : 'Bearish Macro/Flow'} (${newsVoteDir})`,
+        name: 'Skill 1C • Concrete Catalyst Urgency Matrix',
+        status: `${topCatalystTag} (${newsVoteDir})`,
         score: Math.min(98, Math.max(85, Math.round(Math.max(newsBullWeight, newsBearWeight) * 0.45))),
       },
     ],
@@ -986,36 +1175,33 @@ export function runMultiAgentForumConsensus(
   const agent2Vote: SpecialistAgentVote = {
     agentId: 'TECHNICAL_ANALYST',
     agentName: 'AGENT 2 • QUANT TECHNICAL & PRICE ACTION',
-    badge: 'PA • EMA • RSI • MACD • BB',
-    specialty: 'Price Action Structure (BOS/CHoCH, Key S/R), EMA 20/50/200, RSI-14, MACD, Bollinger',
+    badge: 'PA • EMA • MFI • ST • RSI • BB',
+    specialty: 'Price Action (BOS/CHoCH, S/R), EMA 20/50/200, Supertrend, MFI(14), RSI-14, MACD, BB Squeeze & 1H HTF',
     vote: taVoteDir,
     score: ta.taScore,
     credibilityOrAccuracyPct: taVoteDir === 'WAIT' ? ta.taScore : Math.min(99, Math.max(70, ta.taScore)),
-    headline: `${ta.structureLabel} | ${ta.emaAlignmentLabel}`,
-    rationale: `Harga $${formatSmartPrice(pair.price).toLocaleString()} berada di antara Support Kunci S1 $${ta.support1.toLocaleString()} (-${ta.distanceToSupportPct}%) & Resistance R1 $${ta.resistance1.toLocaleString()} (+${ta.distanceToResistancePct}%). RSI(14)=${ta.rsi14} (${ta.rsiState.replace(
-      /_/g,
-      ' '
-    )}), MACD ${ta.macdState.replace(/_/g, ' ')}, Bollinger %B=${ta.bbPercentB}.`,
+    headline: `${ta.structureLabel} | ${ta.marketRegime || ta.emaAlignmentLabel}`,
+    rationale: `Harga $${formatSmartPrice(pair.price).toLocaleString()} | Regime ${ta.marketRegime || 'NORMAL'} | Supertrend ${ta.supertrendDirection || 'NEUTRAL'} | MFI(14)=${ta.mfi14 ?? 50} | RSI(14)=${ta.rsi14} | S1 $${ta.support1.toLocaleString()} (-${ta.distanceToSupportPct}%) / R1 $${ta.resistance1.toLocaleString()} (+${ta.distanceToResistancePct}%)${ta.pullbackZoneAligned ? ' | Zona Pullback EMA20/VWAP Terkonfirmasi!' : ''}.`,
     metricsPillars: [
       `EMA 20/50/200: ${ta.ema20} / ${ta.ema50} / ${ta.ema200}`,
-      `RSI(14): ${ta.rsi14} • MACD Hist: ${ta.macdHistogram}`,
-      `BB(20,2) %B: ${ta.bbPercentB} (${ta.bbState.replace(/_/g, ' ')})`,
+      `RSI(14): ${ta.rsi14} • MFI(14): ${ta.mfi14 ?? 50} • MACD: ${ta.macdHistogram}`,
+      `Supertrend: ${ta.supertrendDirection || 'N/A'} • Regime: ${ta.marketRegime || 'N/A'}`,
       `Key S1: $${ta.support1} • Key R1: $${ta.resistance1}`,
     ],
     subSkills: [
       {
-        name: 'Skill 2A • Price Action BOS/CHoCH & Key S/R',
-        status: `${ta.structureLabel} (S1 $${ta.support1.toLocaleString()})`,
+        name: 'Skill 2A • Price Action BOS/CHoCH & Pullback S/R',
+        status: `${ta.structureLabel}${ta.pullbackZoneAligned ? ' (Pullback Zone)' : ''}`,
         score: Math.min(99, Math.max(84, ta.taScore + 2)),
       },
       {
-        name: 'Skill 2B • EMA 20/50/200 & Bollinger(20,2σ)',
-        status: `BB %B ${ta.bbPercentB} • ${ta.bbState.replace(/_/g, ' ')}`,
+        name: 'Skill 2B • Supertrend, EMA Stack & BB Squeeze',
+        status: `ST ${ta.supertrendDirection || 'N/A'} • ${ta.marketRegime || ta.bbState}`,
         score: Math.min(98, Math.max(82, ta.taScore)),
       },
       {
-        name: 'Skill 2C • RSI(14) & MACD(12,26,9) Impulse',
-        status: `RSI ${ta.rsi14} • MACD ${ta.macdHistogram >= 0 ? '+' : ''}${ta.macdHistogram}`,
+        name: 'Skill 2C • MFI(14) Volume Flow, RSI(14) & MACD',
+        status: `MFI ${ta.mfi14 ?? 50} • RSI ${ta.rsi14} • MACD ${ta.macdHistogram >= 0 ? '+' : ''}${ta.macdHistogram}`,
         score: Math.min(99, Math.max(83, ta.taScore + 1)),
       },
     ],

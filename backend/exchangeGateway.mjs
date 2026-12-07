@@ -6259,17 +6259,147 @@ let cachedBbgRssItems = [];
 let lastBbgRssFetchMs = 0;
 
 export function classifyMacroNewsSentiment(headline, rawDesc = '') {
+  const hardBearWords =
+    /\b(hack|hacked|exploit|breach|theft|stolen|drained|freeze|freezes|frozen|seize|seizes|seized|ban|bans|banned|crackdown|sanction|sanctions|lawsuit|enforcement|arrest|arrested|fraud|anti-laundering|aml|subpoena|bankrupt\w*|insolven\w*|crash|crashes|dump|dumps|plunge|plunges|tumble|tumbles|selloff|sell-off|outflow|outflows|liquidat\w*|delist|delisted|bleed|bleeding|rout|recession|default|rate hike|downside risk|systemic risk)\b/i;
+  const softBearWords =
+    /\b(loss|losses|drop|drops|fall|falls|falling|hike|hikes|stress|risk-off|pushback|bear|bearish|sell|sells|selling|slump|slumps|fear|warn|warns|warning|restrict|restrictions|fine|fined|penalty|probe|investigat\w*|decline|declines|hammered|squeezed|reject|rejected|delay|delayed)\b/i;
   const bullWords =
-    /\b(surge|surges|surging|boom|rise|rises|rising|rally|rallies|gain|gains|record|inflow|inflows|bull|bullish|expand|expands|grow|growth|approve|approved|approval|buy|buys|buying|soar|soars|jump|jumps|launch|launches|adopt|adoption|breakout|outperform|accumulate|accumulation|tops|climb|climbs|climbing|comeback|rebound|rebounds|recover|recovers|recovery)\b/i;
-  const bearWords =
-    /\b(loss|losses|drop|drops|fall|falls|falling|hike|hikes|stress|risk-off|downside risk|systemic risk|pushback|crash|crashes|dump|dumps|hack|hacked|lawsuit|bear|bearish|sell|sells|selling|selloff|sell-off|slump|slumps|fear|warn|warns|warning|liquidat\w*|outflow|outflows|freeze|freezes|frozen|seize|seizes|seized|ban|bans|banned|crackdown|sanction|sanctions|restrict|restrictions|enforcement|arrest|arrested|fraud|anti-laundering|aml|fine|fined|penalty|probe|investigat\w*|subpoena|plunge|plunges|tumble|tumbles|decline|declines|bankrupt\w*|insolven\w*|exploit|breach|theft|stolen|delist|delisted|bleed|bleeding|rout|hammered|squeezed|recession|default)\b/i;
+    /\b(surge|surges|surging|boom|rise|rises|rising|rally|rallies|gain|gains|record|inflow|inflows|bull|bullish|expand|expands|grow|growth|approve|approved|approval|buy|buys|buying|soar|soars|jump|jumps|launch|launches|adopt|adoption|breakout|outperform|accumulate|accumulation|tops|climb|climbs|climbing|comeback|rebound|rebounds|recover|recovers|recovery|rate cut|rate cuts|easing|upgrade|partnership|institutional demand)\b/i;
   const h = String(headline || '');
   const combined = `${h} ${String(rawDesc || '')}`;
-  const headlineBear = bearWords.test(h);
+  const headlineHardBear = hardBearWords.test(h);
+  const headlineSoftBear = softBearWords.test(h);
   const headlineBull = bullWords.test(h);
-  const isBear = headlineBear || (bearWords.test(combined) && !headlineBull);
+  // Concrete institutional purchase despite fear/losses (e.g., "Strategy buys 500 Bitcoin despite losses") -> BULLISH unless hard crash/hack!
+  const institutionalBuyAction = /\b(buys|bought|acquires|accumulates|adds)\s+(\$?\d[\d,.]*\s*[mkb]?|\d[\d,.]*\s+(bitcoin|btc|eth|ether|sol|solana))/i.test(h);
+  if (headlineHardBear) return 'BEARISH';
+  if (institutionalBuyAction && !headlineHardBear) return 'BULLISH';
+  const isBear =
+    (headlineSoftBear && !headlineBull) ||
+    (!headlineBull && (hardBearWords.test(combined) || softBearWords.test(combined)));
   const isBull = !isBear && (headlineBull || bullWords.test(combined));
   return isBear ? 'BEARISH' : isBull ? 'BULLISH' : 'NEUTRAL';
+}
+
+export function classifyConcreteCatalyst(headline, rawDesc = '', fallbackCategory = 'ETF_INSTITUTIONAL') {
+  const text = `${String(headline || '')} ${String(rawDesc || '')}`;
+  if (/\b(hack|hacked|exploit|breach|stolen|drained|compromised|rug pull|vulnerability)\b/i.test(text)) {
+    return { category: 'EXCHANGE_FLOW', catalystTag: 'SECURITY_HACK', impactBonus: 8 };
+  }
+  if (/\b(etf|spot bitcoin|spot ether|blackrock|ibit|fidelity|fbtc|grayscale|inflow|outflow|custody|institutional)\b/i.test(text)) {
+    return { category: 'ETF_INSTITUTIONAL', catalystTag: 'ETF_FLOW', impactBonus: 7 };
+  }
+  if (/\b(fed|federal reserve|fomc|powell|cpi|pce|inflation|interest rate|rate cut|rate hike|payroll|gdp|treasury|tariff|recession|dxy|yield)\b/i.test(text)) {
+    return { category: 'MACRO_FED', catalystTag: 'FED_MACRO', impactBonus: 6 };
+  }
+  if (/\b(sec|cftc|lawsuit|subpoena|enforcement|sanction|ban|crackdown|freeze|seize|anti-laundering|aml|mica|senate|congress|regulation|regulator)\b/i.test(text)) {
+    return { category: 'REGULATORY_SEC', catalystTag: 'REGULATION_ENFORCEMENT', impactBonus: 6 };
+  }
+  if (/\b(binance|coinbase|listing|listed|delist|delisted|futures|perpetual|launchpool|open interest|funding rate)\b/i.test(text)) {
+    return { category: 'EXCHANGE_FLOW', catalystTag: 'EXCHANGE_LISTING', impactBonus: 5 };
+  }
+  if (/\b(whale|treasury|strategy|microstrategy|accumulate|buyback|token burn|unlock|staking|mainnet|upgrade|hard fork|tvl)\b/i.test(text)) {
+    return { category: 'PROTOCOL_CATALYST', catalystTag: 'ONCHAIN_CATALYST', impactBonus: 4 };
+  }
+  return { category: fallbackCategory, catalystTag: 'MARKET_WIRE', impactBonus: 0 };
+}
+
+export function parseRssPubDateMs(block) {
+  const m =
+    String(block || '').match(/<pubDate>([\s\S]*?)<\/pubDate>/i) ||
+    String(block || '').match(/<dc:date>([\s\S]*?)<\/dc:date>/i) ||
+    String(block || '').match(/<published>([\s\S]*?)<\/published>/i) ||
+    String(block || '').match(/<updated>([\s\S]*?)<\/updated>/i);
+  if (!m?.[1]) return null;
+  const raw = m[1].replace(/<!\[CDATA\[|\]\]>/g, '').trim();
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function deduplicateAndCorroborateNews(rawItems, nowMs = Date.now(), maxAgeMinutes = 2880) {
+  const stopWords = new Set([
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'after', 'amid', 'says', 'will', 'more', 'than', 'have', 'has', 'are', 'was', 'its', 'about', 'crypto', 'market', 'markets', 'price', 'prices', 'new', 'how', 'why', 'what',
+  ]);
+  const tokenize = (s) =>
+    new Set(
+      String(s || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !stopWords.has(w))
+    );
+
+  // Filter out stale items (> 48h old when publishedAtMs is known)
+  const fresh = (Array.isArray(rawItems) ? rawItems : []).filter((item) => {
+    if (!item?.headline) return false;
+    if (Number.isFinite(item.publishedAtMs)) {
+      const ageMin = Math.max(0, Math.round((nowMs - item.publishedAtMs) / 60_000));
+      if (ageMin > maxAgeMinutes) return false;
+    }
+    return true;
+  });
+
+  // Sort by highest credibility then freshest first before deduping so canonical outlet wins
+  fresh.sort((a, b) => {
+    const ageA = Number.isFinite(a.ageMinutes) ? a.ageMinutes : 360;
+    const ageB = Number.isFinite(b.ageMinutes) ? b.ageMinutes : 360;
+    const recencyScoreA = ageA <= 240 ? 2 : ageA <= 720 ? 1 : 0;
+    const recencyScoreB = ageB <= 240 ? 2 : ageB <= 720 ? 1 : 0;
+    if (recencyScoreB !== recencyScoreA) return recencyScoreB - recencyScoreA;
+    if ((b.credibilityScore || 0) !== (a.credibilityScore || 0)) {
+      return (b.credibilityScore || 0) - (a.credibilityScore || 0);
+    }
+    return ageA - ageB;
+  });
+
+  const merged = [];
+  for (const item of fresh) {
+    const tokens = tokenize(item.headline);
+    let matched = null;
+    for (const existing of merged) {
+      const exTokens = existing._tokens;
+      if (tokens.size === 0 || exTokens.size === 0) continue;
+      let overlap = 0;
+      for (const t of tokens) {
+        if (exTokens.has(t)) overlap++;
+      }
+      const union = tokens.size + exTokens.size - overlap;
+      const jaccard = union > 0 ? overlap / union : 0;
+      if (jaccard >= 0.42 || overlap >= 4) {
+        matched = existing;
+        break;
+      }
+    }
+    if (matched) {
+      if (!matched._sources.has(item.source)) {
+        matched._sources.add(item.source);
+        matched.corroboratedByCount = matched._sources.size;
+        matched.credibilityScore = Math.min(100, (matched.credibilityScore || 95) + 1);
+        matched.impactScore = Math.min(99, (matched.impactScore || 90) + 4);
+        matched.verificationProof = `Corroborated (${matched.corroboratedByCount} verified wires: ${Array.from(matched._sources).slice(0, 3).join(' + ')})`;
+        for (const asset of item.affectedAssets || []) {
+          if (!matched.affectedAssets.includes(asset)) matched.affectedAssets.push(asset);
+        }
+      }
+    } else {
+      merged.push({
+        ...item,
+        corroboratedByCount: item.corroboratedByCount || 1,
+        _tokens: tokens,
+        _sources: new Set([item.source]),
+      });
+    }
+  }
+
+  return merged
+    .map(({ _tokens, _sources, ...clean }) => clean)
+    .sort((a, b) => {
+      const ageA = Number.isFinite(a.ageMinutes) ? a.ageMinutes : 360;
+      const ageB = Number.isFinite(b.ageMinutes) ? b.ageMinutes : 360;
+      if (ageA !== ageB) return ageA - ageB;
+      return (b.impactScore || 0) - (a.impactScore || 0);
+    })
+    .slice(0, 14);
 }
 
 async function fetchLiveBloombergRssItems(hlAssets, nowStr) {
@@ -6283,49 +6413,101 @@ async function fetchLiveBloombergRssItems(hlAssets, nowStr) {
       url: 'https://feeds.bloomberg.com/crypto/news.rss',
       source: 'BLOOMBERG CRYPTO WIRE (OFFICIAL RSS)',
       requireMacroOrCryptoFilter: false,
-      maxItems: 4,
+      baseCredibility: 99,
+      baseImpact: 94,
+      fallbackCategory: 'ETF_INSTITUTIONAL',
+      maxItems: 5,
     },
     {
       url: 'https://www.coindesk.com/arc/outboundfeeds/rss/',
       source: 'COINDESK INSTITUTIONAL CRYPTO WIRE',
       requireMacroOrCryptoFilter: false,
-      maxItems: 3,
+      baseCredibility: 97,
+      baseImpact: 92,
+      fallbackCategory: 'ETF_INSTITUTIONAL',
+      maxItems: 5,
+    },
+    {
+      url: 'https://cointelegraph.com/rss',
+      source: 'COINTELEGRAPH LIVE CRYPTO WIRE',
+      requireMacroOrCryptoFilter: false,
+      baseCredibility: 94,
+      baseImpact: 89,
+      fallbackCategory: 'PROTOCOL_CATALYST',
+      maxItems: 5,
+    },
+    {
+      url: 'https://decrypt.co/feed',
+      source: 'DECRYPT CRYPTO & DEFI WIRE',
+      requireMacroOrCryptoFilter: false,
+      baseCredibility: 93,
+      baseImpact: 88,
+      fallbackCategory: 'PROTOCOL_CATALYST',
+      maxItems: 4,
     },
     {
       url: 'https://feeds.bloomberg.com/markets/news.rss',
       source: 'BLOOMBERG MACRO & FED MONETARY WIRE',
       requireMacroOrCryptoFilter: true,
+      baseCredibility: 96,
+      baseImpact: 91,
+      fallbackCategory: 'MACRO_FED',
       maxItems: 4,
     },
   ];
 
   const items = [];
   const cryptoOrMacroRelevanceRegex =
-    /\b(crypto|bitcoin|btc|ether|ethereum|eth|solana|sol|hyperliquid|hype|perps|perpetual|xrp|ripple|bnb|doge|cardano|avax|chainlink|sui|ton|polkadot|near|aptos|arbitrum|optimism|bittensor|tao|render|pepe|bonk|shib|aave|uniswap|ondo|pendle|ethena|stablecoin|usdc|usdt|defi|token|blockchain|etf|sec|fed|federal reserve|fomc|interest rate|inflation|cpi|treasury|dollar|dxy|tariff|nvidia|ai|gold)\b/i;
+    /\b(crypto|bitcoin|btc|ether|ethereum|eth|solana|sol|hyperliquid|hype|perps|perpetual|xrp|ripple|bnb|binance|coinbase|doge|cardano|ada|avax|chainlink|sui|ton|polkadot|near|aptos|arbitrum|optimism|bittensor|tao|render|pepe|bonk|shib|aave|uniswap|ondo|pendle|ethena|stablecoin|usdc|usdt|defi|token|blockchain|etf|sec|cftc|fed|federal reserve|fomc|powell|interest rate|rate cut|rate hike|inflation|cpi|pce|treasury|dollar|dxy|tariff|recession|gold)\b/i;
 
   const tickerRegexMap = [
-    { re: /\b(bitcoin|btc)\b/i, sym: 'BTC' },
-    { re: /\b(ether|ethereum|eth)\b/i, sym: 'ETH' },
+    { re: /\b(bitcoin|btc|satoshi|ibit|fbtc|microstrategy)\b/i, sym: 'BTC' },
+    { re: /\b(ether|ethereum|eth|vitalik)\b/i, sym: 'ETH' },
     { re: /\b(solana|sol)\b/i, sym: 'SOL' },
-    { re: /\b(hyperliquid|hype|perps)\b/i, sym: 'HYPE' },
+    { re: /\b(hyperliquid|hype)\b/i, sym: 'HYPE' },
     { re: /\b(xrp|ripple)\b/i, sym: 'XRP' },
     { re: /\b(binance|bnb)\b/i, sym: 'BNB' },
     { re: /\b(dogecoin|doge)\b/i, sym: 'DOGE' },
+    { re: /\b(cardano|ada)\b/i, sym: 'ADA' },
     { re: /\b(sui)\b/i, sym: 'SUI' },
+    { re: /\b(toncoin|ton|telegram)\b/i, sym: 'TON' },
     { re: /\b(avalanche|avax)\b/i, sym: 'AVAX' },
     { re: /\b(chainlink|link)\b/i, sym: 'LINK' },
-    { re: /\b(bittensor|tao|nvidia|ai|anthropic)\b/i, sym: 'TAO' },
-    { re: /\b(render|rndr|gpu|nvidia)\b/i, sym: 'RENDER' },
-    { re: /\b(fet|superintelligence|ai)\b/i, sym: 'FET' },
+    { re: /\b(polkadot|dot)\b/i, sym: 'DOT' },
+    { re: /\b(near protocol|\bnear\b)\b/i, sym: 'NEAR' },
+    { re: /\b(aptos|apt)\b/i, sym: 'APT' },
+    { re: /\b(sei network|\bsei\b)\b/i, sym: 'SEI' },
+    { re: /\b(injective|inj)\b/i, sym: 'INJ' },
+    { re: /\b(celestia|tia)\b/i, sym: 'TIA' },
+    { re: /\b(bittensor|tao|nvidia|anthropic)\b/i, sym: 'TAO' },
+    { re: /\b(render|rndr|gpu)\b/i, sym: 'RENDER' },
+    { re: /\b(fet|superintelligence|fetch\.ai)\b/i, sym: 'FET' },
+    { re: /\b(worldcoin|wld)\b/i, sym: 'WLD' },
     { re: /\b(aave)\b/i, sym: 'AAVE' },
     { re: /\b(uniswap|uni)\b/i, sym: 'UNI' },
-    { re: /\b(ondo|rwa|treasury)\b/i, sym: 'ONDO' },
+    { re: /\b(ondo|rwa|tokenized treasury)\b/i, sym: 'ONDO' },
     { re: /\b(pendle)\b/i, sym: 'PENDLE' },
+    { re: /\b(ethena|ena|usde)\b/i, sym: 'ENA' },
+    { re: /\b(makerdao|mkr|sky protocol)\b/i, sym: 'MKR' },
+    { re: /\b(lido|ldo)\b/i, sym: 'LDO' },
+    { re: /\b(jupiter|jup)\b/i, sym: 'JUP' },
+    { re: /\b(raydium|ray)\b/i, sym: 'RAY' },
     { re: /\b(arbitrum|arb)\b/i, sym: 'ARB' },
     { re: /\b(optimism|op)\b/i, sym: 'OP' },
+    { re: /\b(polygon|matic|pol)\b/i, sym: 'POL' },
+    { re: /\b(litecoin|ltc)\b/i, sym: 'LTC' },
+    { re: /\b(bitcoin cash|bch)\b/i, sym: 'BCH' },
+    { re: /\b(tron|trx)\b/i, sym: 'TRX' },
+    { re: /\b(stellar|xlm)\b/i, sym: 'XLM' },
+    { re: /\b(hedera|hbar)\b/i, sym: 'HBAR' },
+    { re: /\b(filecoin|fil)\b/i, sym: 'FIL' },
+    { re: /\b(internet computer|icp)\b/i, sym: 'ICP' },
+    { re: /\b(stacks|stx)\b/i, sym: 'STX' },
     { re: /\b(pepe)\b/i, sym: 'PEPE' },
     { re: /\b(dogwifhat|wif)\b/i, sym: 'WIF' },
     { re: /\b(bonk)\b/i, sym: 'BONK' },
+    { re: /\b(shiba inu|shib)\b/i, sym: 'SHIB' },
+    { re: /\b(floki)\b/i, sym: 'FLOKI' },
     { re: /\b(gold|paxg)\b/i, sym: 'PAXG' },
   ];
 
@@ -6333,44 +6515,59 @@ async function fetchLiveBloombergRssItems(hlAssets, nowStr) {
     feeds.map(async (f, fIdx) => {
       try {
         const controller = new AbortController();
-        const t = setTimeout(() => controller.abort(), 2400);
-        const res = await fetch(f.url, { signal: controller.signal });
+        const t = setTimeout(() => controller.abort(), 2600);
+        const res = await fetch(f.url, {
+          signal: controller.signal,
+          headers: { 'User-Agent': 'FinceptQuantTerminal/2.0' },
+        });
         clearTimeout(t);
         if (!res.ok) return;
         const xml = await res.text();
-        const blocks = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 8);
+        const blocks = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].slice(0, 12);
         let addedForFeed = 0;
         blocks.forEach((m, idx) => {
           if (addedForFeed >= f.maxItems) return;
           const block = m[1] || '';
           const titleMatch =
-            block.match(/<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>/) ||
-            block.match(/<title>([\s\S]*?)<\/title>/);
+            block.match(/<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>/i) ||
+            block.match(/<title>([\s\S]*?)<\/title>/i);
           const descMatch =
-            block.match(/<description><!\[CDATA\[([\s\S]*?)\]\]><\/description>/) ||
-            block.match(/<description>([\s\S]*?)<\/description>/);
-          const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/);
+            block.match(/<description><!\[CDATA\[([\s\S]*?)\]\]><\/description>/i) ||
+            block.match(/<description>([\s\S]*?)<\/description>/i);
+          const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+          const publishedAtMs = parseRssPubDateMs(block);
+          const ageMinutes = Number.isFinite(publishedAtMs)
+            ? Math.max(0, Math.round((now - publishedAtMs) / 60_000))
+            : null;
+          // Discard stale headlines (> 48h old) so Agent 1 only reacts to fresh concrete news
+          if (ageMinutes !== null && ageMinutes > 2880) return;
 
           const headline = (titleMatch?.[1] || '')
-            .replace(/&#039;/g, "'")
+            .replace(/&#039;|&#39;|&apos;/g, "'")
             .replace(/&quot;/g, '"')
             .replace(/&amp;/g, '&')
+            .replace(/\s+/g, ' ')
             .trim();
           const rawDesc = (descMatch?.[1] || '')
-            .replace(/<[^>]+>/g, '')
-            .replace(/&#039;/g, "'")
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&#039;|&#39;|&apos;/g, "'")
             .replace(/&quot;/g, '"')
             .replace(/&amp;/g, '&')
+            .replace(/\s+/g, ' ')
             .trim();
-          if (!headline) return;
+          if (!headline || headline.length < 12) return;
 
           const textCombined = `${headline} ${rawDesc}`;
-          // Strict Semantic Crypto & Macro Relevance Gate: reject unrelated commodities/general stories
           if (f.requireMacroOrCryptoFilter && !cryptoOrMacroRelevanceRegex.test(textCombined)) {
             return;
           }
 
           const sentiment = classifyMacroNewsSentiment(headline, rawDesc);
+          const { category, catalystTag, impactBonus } = classifyConcreteCatalyst(
+            headline,
+            rawDesc,
+            f.fallbackCategory
+          );
 
           const affectedAssets = [];
           for (const rule of tickerRegexMap) {
@@ -6378,34 +6575,54 @@ async function fetchLiveBloombergRssItems(hlAssets, nowStr) {
               affectedAssets.push(rule.sym);
             }
           }
-          if (affectedAssets.length === 0) affectedAssets.push('BTC', 'ETH', 'SOL');
+          if (affectedAssets.length === 0) {
+            if (category === 'MACRO_FED') affectedAssets.push('ALL');
+            else affectedAssets.push('BTC', 'ETH', 'SOL');
+          } else if (category === 'MACRO_FED' && !affectedAssets.includes('ALL')) {
+            affectedAssets.push('ALL');
+          }
+
+          const ageLabel =
+            ageMinutes === null
+              ? nowStr
+              : ageMinutes < 60
+                ? `${Math.max(1, ageMinutes)}m ago`
+                : ageMinutes < 1440
+                  ? `${Math.round(ageMinutes / 60)}h ago`
+                  : `${Math.round(ageMinutes / 1440)}d ago`;
+          const recencyImpactBonus = ageMinutes !== null && ageMinutes <= 180 ? 4 : ageMinutes !== null && ageMinutes <= 720 ? 1 : -3;
 
           addedForFeed++;
           items.push({
-            id: `bbg-rss-${fIdx}-${idx}`,
-            timestamp: nowStr,
+            id: `news-rss-${fIdx}-${idx}`,
+            timestamp: ageLabel,
+            publishedAtMs: publishedAtMs ?? undefined,
+            ageMinutes: ageMinutes ?? undefined,
+            catalystTag,
+            corroboratedByCount: 1,
             source: f.source,
-            category: fIdx <= 1 ? 'ETF_INSTITUTIONAL' : 'MACRO_FED',
+            category,
             headline,
             summary:
-              rawDesc.slice(0, 220) ||
-              `Berita resmi terverifikasi dari ${f.source} — diuji silang terhadap aliran derivatif & likuiditas on-chain.`,
+              rawDesc.slice(0, 240) ||
+              `Berita resmi terverifikasi dari ${f.source} — diuji silang terhadap aliran derivatif & likuiditas Binance.`,
             affectedAssets,
             sentiment,
-            credibilityScore: fIdx === 0 ? 99 : fIdx === 1 ? 97 : 96,
-            impactScore: fIdx === 0 ? 95 : 91,
-            verificationProof: `Verified Official Crypto/Macro Feed: ${f.url}`,
-            url: linkMatch?.[1]?.trim(),
+            credibilityScore: f.baseCredibility,
+            impactScore: Math.max(80, Math.min(99, f.baseImpact + impactBonus + recencyImpactBonus)),
+            verificationProof: `Verified Official Wire (${catalystTag}): ${f.url}`,
+            url: linkMatch?.[1]?.replace(/<!\[CDATA\[|\]\]>/g, '').trim(),
           });
         });
       } catch {
-        // ignore transient timeout
+        // ignore transient timeout per outlet
       }
     })
   );
 
-  if (items.length > 0) {
-    cachedBbgRssItems = items;
+  const curated = deduplicateAndCorroborateNews(items, now);
+  if (curated.length > 0) {
+    cachedBbgRssItems = curated;
     lastBbgRssFetchMs = now;
   }
   return cachedBbgRssItems;

@@ -381,6 +381,10 @@ export interface VerifiedNewsItem {
   impactScore: number; // 0 - 100 market sensitivity
   verificationProof: string;
   url?: string;
+  publishedAtMs?: number;
+  ageMinutes?: number;
+  catalystTag?: string;
+  corroboratedByCount?: number;
 }
 
 export interface TechnicalAnalysisSnapshot {
@@ -435,6 +439,11 @@ export interface TechnicalAnalysisSnapshot {
     | 'MEAN_REVERSION_ZONE';
   atr14: number;
   atrPct: number;
+  mfi14?: number;
+  supertrendDirection?: 'BULLISH' | 'BEARISH';
+  marketRegime?: 'TRENDING_UP' | 'TRENDING_DOWN' | 'SQUEEZE_BREAKOUT' | 'CHOPPY_RANGE';
+  pullbackZoneAligned?: boolean;
+  btcMacroBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   taScore: number;
   recommendedSide: 'LONG' | 'SHORT' | 'WAIT';
   summary: string;

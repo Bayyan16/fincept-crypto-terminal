@@ -763,4 +763,157 @@ test.describe('Issues #46-#51 End-to-End Real-Money Integrity & Automation Contr
     expect(res.conflictHasVeto).toBe(true);
     expect(res.conflictVerdict).toBe('VETO_RISK_BLOCK');
   });
+
+  test('DEEP QUANT TA (MFI-14, Supertrend, BTC Macro Correlation Guard) & PROGRESSIVE TRAILING PROFIT-LOCK LADDER', async ({ page }) => {
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    const res = await page.evaluate(async () => {
+      const forum = await import('/src/engine/multiAgentForum.ts');
+      const skills = await import('/src/engine/agentSkills.ts');
+
+      const baseMkt = {
+        symbol: 'SOL-PERP',
+        baseAsset: 'SOL',
+        quoteAsset: 'USDT',
+        hlCoin: 'SOL',
+        binanceSymbol: 'SOLUSDT',
+        marketType: 'PERP',
+        primaryExchange: 'BINANCE',
+        supportedExchanges: ['BINANCE'],
+        price: 100,
+        change24h: 2.1,
+        high24h: 102,
+        low24h: 97,
+        volume24hUsd: 400_000_000,
+        openInterestUsd: 150_000_000,
+        fundingRate: 0.008,
+        spreadBps: 0.5,
+        depthPlusMinusHalfPctUsd: 10_000_000,
+        dexPoolTvlUsd: 0,
+        liquidityScore: 95,
+        obiScore: 0.35,
+        cvdDelta15mUsd: 2_000_000,
+        whaleNetFlow1hUsd: 2_500_000,
+        whaleBias: 'STRONG LONG',
+        isLiveSynced: true,
+        hasRealOrderbook: true,
+        hasRealWhaleFlow: true,
+        hasRealCandles: true,
+      };
+
+      const cleanLongCandles = Array.from({ length: 48 }, (_, i) => {
+        const wave = Math.sin((i - 46) * 0.55) * 1.1;
+        const px = 100 + i * 0.14 + wave;
+        const open = i === 47 ? px - 0.65 : px - 0.18;
+        const close = px;
+        return {
+          time: Date.now() - (48 - i) * 900_000,
+          label: `L${i}`,
+          open,
+          high: Math.max(open, close) + 0.35,
+          low: Math.min(open, close) - 0.35,
+          close,
+          volume: i >= 45 ? 950_000 : 500_000,
+          cvd: i * 160_000,
+        };
+      });
+      const solMkt = { ...baseMkt, price: cleanLongCandles[47].close };
+
+      // 1. Clean uptrend computes MFI(14), Supertrend BULLISH, and TRENDING_UP regime
+      const normalTa = forum.computeTechnicalAnalysisSnapshot(solMkt, cleanLongCandles, {
+        change24h: 1.8,
+        trendBias: 'BULLISH',
+      });
+
+      // 2. BTC Macro Crash (-4.5% BEARISH) MUST block blind altcoin LONG!
+      const btcCrashBlockedTa = forum.computeTechnicalAnalysisSnapshot(solMkt, cleanLongCandles, {
+        change24h: -4.5,
+        trendBias: 'BEARISH',
+      });
+
+      // 3. Progressive Stepped Trailing Profit-Lock Ladder:
+      //    - Peak +18%, pulled back to +11.0% (<= Tier 2 floor +11.5%) -> AUTO_TAKE_PROFIT_NOW even if OB is strong!
+      const tier2Lock = skills.evaluateActivePositionDeepIntelligence(
+        {
+          id: 'pos-ladder-2',
+          symbol: 'SOL-PERP',
+          side: 'LONG',
+          entryPrice: 100,
+          currentPrice: 102.2,
+          sizeUsd: 28,
+          leverage: 5,
+          unrealizedPnlPct: 11.0,
+          unrealizedPnlUsd: 0.62,
+          peakPnlPct: 18.0,
+        },
+        solMkt,
+        [],
+        20,
+        -5.5,
+        []
+      );
+
+      //    - Peak +28%, still surging near peak at +26.5% (> Tier 3 floor 22.4%) with strong OB/Whale -> RIDE_PROFIT_TRAIL!
+      const tier3Runner = skills.evaluateActivePositionDeepIntelligence(
+        {
+          id: 'pos-ladder-3-ride',
+          symbol: 'SOL-PERP',
+          side: 'LONG',
+          entryPrice: 100,
+          currentPrice: 105.3,
+          sizeUsd: 28,
+          leverage: 5,
+          unrealizedPnlPct: 26.5,
+          unrealizedPnlUsd: 1.48,
+          peakPnlPct: 28.0,
+        },
+        solMkt,
+        [],
+        20,
+        -5.5,
+        []
+      );
+
+      //    - Peak +28%, pulled back to +21.5% (<= Tier 3 floor 22.4%) -> AUTO_TAKE_PROFIT_NOW!
+      const tier3Lock = skills.evaluateActivePositionDeepIntelligence(
+        {
+          id: 'pos-ladder-3-lock',
+          symbol: 'SOL-PERP',
+          side: 'LONG',
+          entryPrice: 100,
+          currentPrice: 104.3,
+          sizeUsd: 28,
+          leverage: 5,
+          unrealizedPnlPct: 21.5,
+          unrealizedPnlUsd: 1.2,
+          peakPnlPct: 28.0,
+        },
+        solMkt,
+        [],
+        20,
+        -5.5,
+        []
+      );
+
+      return {
+        mfi14: normalTa.mfi14,
+        supertrendDirection: normalTa.supertrendDirection,
+        marketRegime: normalTa.marketRegime,
+        normalSide: normalTa.recommendedSide,
+        btcCrashBlockedSide: btcCrashBlockedTa.recommendedSide,
+        tier2Decision: tier2Lock.decision,
+        tier2Reason: tier2Lock.reason,
+        tier3RideDecision: tier3Runner.decision,
+        tier3LockDecision: tier3Lock.decision,
+      };
+    });
+
+    expect(res.mfi14).toBeGreaterThan(50);
+    expect(res.supertrendDirection).toBe('BULLISH');
+    expect(res.normalSide).toBe('LONG');
+    expect(res.btcCrashBlockedSide).toBe('WAIT');
+    expect(res.tier2Decision).toBe('AUTO_TAKE_PROFIT_NOW');
+    expect(res.tier2Reason).toContain('PROGRESSIVE TRAILING LADDER');
+    expect(res.tier3RideDecision).toBe('RIDE_PROFIT_TRAIL');
+    expect(res.tier3LockDecision).toBe('AUTO_TAKE_PROFIT_NOW');
+  });
 });

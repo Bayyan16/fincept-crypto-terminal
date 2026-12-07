@@ -14,10 +14,13 @@ import {
 } from '../backend/realExecutionRouter.mjs';
 import {
   buildJupiterSwapTransaction,
+  classifyConcreteCatalyst,
   classifyMacroNewsSentiment,
+  deduplicateAndCorroborateNews,
   executeRealExchangeOrder,
   getBinanceSynchronizedSnapshot,
   getRealAggregatedOrderbook,
+  parseRssPubDateMs,
   resetBinanceRateLimitForTest,
   verifyAndFetchAccountBalance,
 } from '../backend/exchangeGateway.mjs';
@@ -736,4 +739,87 @@ test('Binance 418/429 Rate-Limit Guard immediately halts further requests to ban
     globalThis.fetch = origFetch;
     resetBinanceRateLimitForTest();
   }
+});
+
+test('Verified Live News Pipeline: parses pubDate recency, rejects stale (>48h), tags concrete catalysts, and boosts cross-outlet corroboration', () => {
+  const nowMs = Date.UTC(2026, 11, 7, 14, 0, 0);
+  const freshMs = nowMs - 30 * 60_000; // 30 minutes ago
+  const staleMs = nowMs - 72 * 3600_000; // 72 hours ago (>48h)
+
+  assert.equal(
+    parseRssPubDateMs(`<pubDate>${new Date(freshMs).toUTCString()}</pubDate>`),
+    freshMs
+  );
+  assert.equal(parseRssPubDateMs('<title>No Date</title>'), null);
+
+  assert.equal(
+    classifyConcreteCatalyst('BlackRock Spot Bitcoin ETF Records $620M Institutional Inflow').catalystTag,
+    'ETF_FLOW'
+  );
+  assert.equal(
+    classifyConcreteCatalyst('Major DeFi Protocol Suffers $45M Bridge Exploit and Hack').catalystTag,
+    'SECURITY_HACK'
+  );
+  assert.equal(
+    classifyConcreteCatalyst('Federal Reserve FOMC Signals Faster Interest Rate Cut Amid Cooling CPI').catalystTag,
+    'FED_MACRO'
+  );
+  assert.equal(
+    classifyConcreteCatalyst('SEC Launches Enforcement Lawsuit Against Unregistered Token Issuer').catalystTag,
+    'REGULATION_ENFORCEMENT'
+  );
+  assert.equal(
+    classifyMacroNewsSentiment("Strategy Buys $24M in Bitcoin, Says the 'Fear Is Louder Than the Threat'"),
+    'BULLISH'
+  );
+  assert.equal(
+    classifyMacroNewsSentiment('Strategy buys 500 Bitcoin despite $24B in unrealized losses'),
+    'BULLISH'
+  );
+
+  const curated = deduplicateAndCorroborateNews(
+    [
+      {
+        id: 'n1',
+        source: 'BLOOMBERG CRYPTO WIRE (OFFICIAL RSS)',
+        headline: 'BlackRock Bitcoin ETF Surges With Record $620M Net Institutional Inflow',
+        publishedAtMs: freshMs,
+        ageMinutes: 30,
+        affectedAssets: ['BTC'],
+        sentiment: 'BULLISH',
+        credibilityScore: 99,
+        impactScore: 94,
+      },
+      {
+        id: 'n2',
+        source: 'COINDESK INSTITUTIONAL CRYPTO WIRE',
+        headline: 'BlackRock Bitcoin ETF Surges on Record $620M Institutional Inflow Wave',
+        publishedAtMs: freshMs - 5 * 60_000,
+        ageMinutes: 35,
+        affectedAssets: ['BTC', 'ETH'],
+        sentiment: 'BULLISH',
+        credibilityScore: 97,
+        impactScore: 92,
+      },
+      {
+        id: 'n-stale',
+        source: 'COINTELEGRAPH LIVE CRYPTO WIRE',
+        headline: 'Three Day Old Stale Bitcoin Rumor From Last Week',
+        publishedAtMs: staleMs,
+        ageMinutes: 4320,
+        affectedAssets: ['BTC'],
+        sentiment: 'BEARISH',
+        credibilityScore: 94,
+        impactScore: 90,
+      },
+    ],
+    nowMs
+  );
+
+  assert.equal(curated.length, 1, 'Stale >48h item rejected and duplicate corroborated headline merged into 1');
+  assert.equal(curated[0].corroboratedByCount, 2);
+  assert.equal(curated[0].credibilityScore, 100);
+  assert.equal(curated[0].impactScore, 98);
+  assert.ok(curated[0].affectedAssets.includes('ETH'));
+  assert.match(curated[0].verificationProof, /Corroborated \(2 verified wires/);
 });
